@@ -1,0 +1,25 @@
+[package]
+name = "mp3glitch"
+version = "1.0.0"
+edition = "2021"
+description = "Interactive image glitcher: raw pixels -> MP3/AAC/Opus -> raw pixels"
+
+[dependencies]
+arboard = "3"
+chrono = "0.4"
+dirs = "5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", features = ["x11", "wayland"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
