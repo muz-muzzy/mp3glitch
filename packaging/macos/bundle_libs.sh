@@ -2,10 +2,14 @@
 # Copy ffmpeg + sox and every non-system dylib they need into <dir> (= MP3Glitch.app/Contents/MacOS),
 # rewriting install names to @loader_path so they run on a clean Mac without Homebrew.
 # Usage: bundle_libs.sh <dir> <ffmpeg> <sox>
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "bundle_libs.sh failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 DEST="${1:?dest dir}"; shift
 mkdir -p "$DEST"
+
+# install_name_tool without the (expected) "invalidates the code signature" noise, but with real errors shown
+int() { local out; out="$(install_name_tool "$@" 2>&1)" || { echo "install_name_tool $*: $out" >&2; return 1; }; }
 
 is_system() { case "$1" in /usr/lib/*|/System/*) return 0 ;; *) return 1 ;; esac; }
 
@@ -48,10 +52,10 @@ while [ ${#QUEUE[@]} -gt 0 ]; do
     if [[ "$seen" != *" $lib "* ]]; then
       seen="$seen$lib "
       cp -f "$real" "$DEST/$lib"; chmod 755 "$DEST/$lib"
-      install_name_tool -id "@loader_path/$lib" "$DEST/$lib" 2>/dev/null
+      int -id "@loader_path/$lib" "$DEST/$lib"
       QUEUE+=("$real")
     fi
-    install_name_tool -change "$ref" "@loader_path/$lib" "$dst" 2>/dev/null
+    int -change "$ref" "@loader_path/$lib" "$dst"
   done
 done
 
