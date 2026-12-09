@@ -90,6 +90,11 @@ jobs:
 
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
+        timeout-minutes: 15
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: brew install ffmpeg
 
       - name: Pack tools into bundled_tools/tools.zip (Linux)
@@ -133,6 +138,7 @@ jobs:
           bash packaging/macos/bundle_libs.sh "$APP/Contents/MacOS" "$(brew --prefix ffmpeg)/bin/ffmpeg" "$RUNNER_TEMP/tools/sox"
           codesign --force --sign - "$APP/Contents/MacOS/mp3glitch-gui"
           codesign --force --sign - "$APP"
+          codesign --verify --strict "$APP"
           # smoke test with a Homebrew-free environment
           env -i PATH=/usr/bin:/bin "$APP/Contents/MacOS/ffmpeg" -version | head -1
           env -i PATH=/usr/bin:/bin "$APP/Contents/MacOS/sox" --version

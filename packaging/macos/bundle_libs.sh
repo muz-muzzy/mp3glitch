@@ -61,9 +61,9 @@ done
 
 # install_name_tool invalidates signatures (mandatory on arm64): re-sign ad hoc
 for f in "$DEST"/*; do
+  [ "$(basename "$f")" = mp3glitch-gui ] && continue  # the app's own binary is signed with the whole bundle
   file "$f" | grep -q Mach-O || continue
-  codesign --force --sign - "$f" 2>&1 | grep -v "replacing existing signature" || true
-  codesign -v "$f" || { echo "codesign failed for $f" >&2; exit 1; }
+  codesign --force --sign - "$f" 2>/dev/null || { echo "codesign failed for $f" >&2; exit 1; }
 done
 
 # sanity: nothing may still point outside the bundle
