@@ -60,7 +60,11 @@ while [ ${#QUEUE[@]} -gt 0 ]; do
 done
 
 # install_name_tool invalidates signatures (mandatory on arm64): re-sign ad hoc
-for f in "$DEST"/*; do codesign --force --sign - "$f" >/dev/null 2>&1; done
+for f in "$DEST"/*; do
+  file "$f" | grep -q Mach-O || continue
+  codesign --force --sign - "$f" 2>&1 | grep -v "replacing existing signature" || true
+  codesign -v "$f" || { echo "codesign failed for $f" >&2; exit 1; }
+done
 
 # sanity: nothing may still point outside the bundle
 bad=0
