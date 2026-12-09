@@ -111,7 +111,7 @@ jobs:
           Compress-Archive -Path "$env:RUNNER_TEMP\tools\ffmpeg.exe", "$env:RUNNER_TEMP\tools\sox.exe" -DestinationPath bundled_tools\tools.zip
 
       # ───────────── build ─────────────
-      - name: Build (Linux / Windows: tools embedded)
+      - name: Build (Linux / Windows, tools embedded)
         if: runner.os != 'macOS'
         run: cargo build --release --features bundle-tools --target ${{ matrix.target }}
 
