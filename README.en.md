@@ -9,12 +9,17 @@
 ## Features
 
 - **Codecs:** MP3, Opus, AAC; tweak bitrate, `pix_fmt`, sample rate and Output Rate (row skew).
-- **SoX rack:** arbitrary effect chain (flanger, phaser, …) applied to the decoded audio.
-- **Real-time:** the heavy stage (codec + SoX) is cached; channel shifts, Global Shift and Byte Crush run in memory on every slider move.
-- **Randomize:** Balanced / Analog / Chaos modes, per-parameter locks, and a **Clear** button that resets all parameters.
+- **SoX rack:** an effect chain applied to the decoded audio — echo, phaser, flanger, reverb, overdrive, chorus, tremolo, pitch, compand, allpass, lowpass, highpass, bandreject, sinc, contrast, downsample, upsample (rack order = chain order; filter frequencies are clamped below Nyquist automatically).
+- **Real-time:** the heavy stage (codec + SoX) is cached; channel shifts, Global Shift and Byte Crush run in memory on every slider move. Everything works at full resolution.
+- **Adjustment layers and masks:** a stack of layers, each with its own glitch parameters, visibility and opacity, blended over the layers below. A layer mask is a **Frame** (rectangle), **Lasso** or **Brush**, with **Feather** and **Invert**; masks can be dragged on the canvas. Layers can be added, duplicated, reordered, hidden, deleted, copied and pasted.
+- **Randomize:** Balanced / Analog / Chaos modes, per-parameter locks, random mask zones with shape presets (Mixed, Rect, Blob, Crack, Dust, Bars, Shards), and a **Clear** button.
+- **Before / After:** split-screen on the canvas, or hold `Space` to see the original.
+- **Waveform and RGB histogram** of the decoded signal.
+- **Animation:** export seamless looping **GIF** and **MP4**; unlocked parameters and masks oscillate over time, masks morph smoothly (Warp / SDF Morph / Shift). Rendering uses all cores; on macOS MP4 is encoded with VideoToolbox (falling back to `libx264`), and a finished GIF opens in Quick Look.
 - **Undo / Redo:** 100 steps, including preset operations.
-- **Trackpad:** two-finger scroll over a slider changes its value (swipe up = increase), `Shift` = ×10/×50, double-click resets; canvas zoom and pan.
-- **Presets:** save, overwrite, rename, duplicate, import/export JSON via the clipboard.
+- **Trackpad:** two-finger scroll over a slider changes its value, `Shift` = ×10/×50, double-click resets; canvas zoom and pan.
+- **Presets:** save, overwrite, rename, duplicate, import/export JSON via the clipboard (layers are stored in the preset).
+- **Interface:** light and dark themes, RU / EN language switch, UI scale.
 - Paste/copy images from/to the clipboard, save as JPG/PNG.
 
 ## Installing dependencies

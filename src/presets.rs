@@ -1,8 +1,8 @@
 use crate::*;
 
+/// The processing parameters of one layer, as stored in presets.json.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
-pub struct Preset {
-    pub name: String,
+pub struct PresetParams {
     pub bitrate: String,
     pub pix_fmt: String,
     pub rate: u32,
@@ -22,27 +22,95 @@ pub struct Preset {
     pub crush: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_rate: Option<u32>,
+}
+
+/// Mask of a stored layer: `shape` is "full", "rect" (`rect` = [x0,y0,x1,y1], 0..1) or "bitmap" (`w`,`h`,`rle`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct MaskSpec {
+    #[serde(default)]
+    pub shape: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub w: u32,
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub h: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rle: Vec<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub feather: u32,
+}
+
+/// One layer of a multi-layer preset (bottom → top).
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct PresetLayer {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub visible: bool,
+    #[serde(default = "d_100", skip_serializing_if = "is_100")]
+    pub opacity: u32,
+    #[serde(default, skip_serializing_if = "MaskSpec::is_default")]
+    pub mask: MaskSpec,
+    #[serde(flatten)]
+    pub p: PresetParams,
+}
+
+/// `name` + the base layer's parameters (flat, as in older versions) + optional `layers` (the full stack) + unknown keys.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Preset {
+    pub name: String,
+    #[serde(flatten)]
+    pub p: PresetParams,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<PresetLayer>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 pub fn d_codec() -> String { "mp3".into() }
 pub fn is_zero(v: &usize) -> bool { *v == 0 }
+fn is_zero32(v: &u32) -> bool { *v == 0 }
+fn is_false(v: &bool) -> bool { !*v }
+fn d_true() -> bool { true }
+fn is_true(v: &bool) -> bool { *v }
+fn d_100() -> u32 { 100 }
+fn is_100(v: &u32) -> bool { *v == 100 }
 
-pub fn presets_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/mp3glitch/presets.json"))
+impl MaskSpec {
+    fn is_default(&self) -> bool {
+        self.rect.is_none() && self.rle.is_empty() && !self.invert && self.feather == 0
+    }
+    fn from_mask(m: &Mask) -> MaskSpec {
+        let mut s = MaskSpec { shape: "full".into(), invert: m.invert, feather: m.feather, ..Default::default() };
+        match &m.shape {
+            Shape::Full => {}
+            Shape::Rect(r) => { s.shape = "rect".into(); s.rect = Some(*r); }
+            Shape::Bitmap(b) => { s.shape = "bitmap".into(); s.w = b.w; s.h = b.h; s.rle = b.to_rle(); }
+        }
+        s
+    }
+    fn to_mask(&self) -> Mask {
+        let shape = match self.shape.as_str() {
+            "rect" => match self.rect {
+                Some(r) if r.iter().all(|v| v.is_finite()) => {
+                    let c = |v: f32| v.clamp(0.0, 1.0);
+                    Shape::Rect([c(r[0].min(r[2])), c(r[1].min(r[3])), c(r[0].max(r[2])), c(r[1].max(r[3]))])
+                }
+                _ => Shape::Full,
+            },
+            "bitmap" => Bitmap::from_rle(self.w, self.h, &self.rle).map(|b| Shape::Bitmap(Arc::new(b))).unwrap_or(Shape::Full),
+            _ => Shape::Full,
+        };
+        Mask { shape, invert: self.invert, feather: self.feather.min(FEATHER_MAX) }
+    }
 }
 
-pub fn load_presets() -> Result<Vec<Preset>, String> {
-    let Some(path) = presets_path() else { return Ok(vec![]) };
-    let Ok(text) = fs::read_to_string(&path) else { return Ok(vec![]) };
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-impl Preset {
-    pub fn from_params(name: &str, p: &Params) -> Preset {
-        Preset {
-            name: name.into(),
+impl PresetParams {
+    pub fn from_params(p: &Params) -> PresetParams {
+        PresetParams {
             bitrate: format!("{}k", p.bitrate),
             pix_fmt: p.pix_fmt.clone(),
             rate: p.rate,
@@ -54,7 +122,6 @@ impl Preset {
             b_shift: p.b_shift as usize,
             crush: p.crush as usize,
             out_rate: p.out_rate,
-            extra: BTreeMap::new(),
         }
     }
     pub fn to_params(&self) -> Params {
@@ -74,9 +141,75 @@ impl Preset {
     }
 }
 
+pub fn presets_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config/mp3glitch/presets.json"))
+}
+
+pub fn load_presets() -> Result<Vec<Preset>, String> {
+    let Some(path) = presets_path() else { return Ok(vec![]) };
+    let Ok(text) = fs::read_to_string(&path) else { return Ok(vec![]) };
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Parameters equal as far as a preset can store them (the order of disabled effects is not kept).
+fn same_params(a: &Params, b: &Params) -> bool {
+    let mut a2 = a.clone();
+    a2.sox = b.sox.clone();
+    a2 == *b && a.sox.args() == b.sox.args()
+}
+
+impl Preset {
+    pub fn from_layers(name: &str, ls: &Layers) -> Preset {
+        let layers = if ls.is_plain() {
+            vec![]
+        } else {
+            ls.list.iter().map(|l| PresetLayer {
+                name: l.name.clone(),
+                visible: l.visible,
+                opacity: l.opacity,
+                mask: MaskSpec::from_mask(&l.mask),
+                p: PresetParams::from_params(&l.params),
+            }).collect()
+        };
+        Preset { name: name.into(), p: PresetParams::from_params(&ls.list[0].params), layers, extra: BTreeMap::new() }
+    }
+
+    /// The layer stack of this preset; `next_id` hands out fresh layer ids.
+    pub fn to_layers(&self, next_id: &mut u64) -> Layers {
+        let mut fresh = || { let i = *next_id; *next_id += 1; i };
+        if self.layers.is_empty() {
+            return Layers::single(fresh(), self.p.to_params());
+        }
+        let list: Vec<Layer> = self.layers.iter().take(MAX_LAYERS).map(|pl| {
+            let mut l = Layer::new(fresh(), pl.name.clone(), pl.p.to_params());
+            l.visible = pl.visible;
+            l.opacity = pl.opacity.min(100);
+            l.mask = pl.mask.to_mask();
+            l
+        }).collect();
+        Layers { list, active: 0 }
+    }
+
+    /// Is this a one-layer preset (applied to the active layer only)?
+    pub fn is_single(&self) -> bool { self.layers.is_empty() }
+
+    /// Highlight test: a one-layer preset is compared with the active layer, a stack with the whole stack.
+    pub fn matches_active(&self, ls: &Layers) -> bool {
+        if self.is_single() { same_params(&self.p.to_params(), &ls.cur().params) } else { self.matches(ls) }
+    }
+
+    /// Does `ls` hold exactly this preset (names, locks and layer ids aside)?
+    pub fn matches(&self, ls: &Layers) -> bool {
+        let q = self.to_layers(&mut 0);
+        q.list.len() == ls.list.len() && q.list.iter().zip(&ls.list).all(|(a, b)| {
+            a.visible == b.visible && a.opacity == b.opacity && a.mask == b.mask && same_params(&a.params, &b.params)
+        })
+    }
+}
+
 /// Write the whole preset list; refuses to overwrite an existing file that does not parse.
 pub fn write_presets(all: &[Preset]) -> Result<(), String> {
-    let path = presets_path().ok_or("нет домашней папки")?;
+    let path = presets_path().ok_or_else(|| tr(Tx::NoHome).to_string())?;
     load_presets()?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(all).map_err(|e| e.to_string())?;
@@ -84,19 +217,18 @@ pub fn write_presets(all: &[Preset]) -> Result<(), String> {
 }
 
 /// Add `p` under `name`, replacing a preset of the same name in place (unknown keys are kept).
-pub fn upsert_preset(all: &mut Vec<Preset>, name: &str, p: &Params) {
-    let mut np = Preset::from_params(name, p);
+pub fn upsert_preset(all: &mut Vec<Preset>, name: &str, ls: &Layers) {
+    let mut np = Preset::from_layers(name, ls);
     match all.iter_mut().find(|u| u.name == name) {
         Some(old) => { np.extra = std::mem::take(&mut old.extra); *old = np; }
         None => all.push(np),
     }
 }
 
-/// `base`, or `base (copy)`, `base (copy) (copy)`… until the name is free.
+/// `base` if free, otherwise `base copy`, `base copy 2`…
 pub fn unique_name(all: &[Preset], base: &str) -> String {
-    let mut n = base.to_string();
-    while all.iter().any(|p| p.name == n) {
-        n.push_str(" (copy)");
+    if !all.iter().any(|p| p.name == base) {
+        return base.to_string();
     }
-    n
+    copy_name(&|n| all.iter().any(|p| p.name == n), base)
 }

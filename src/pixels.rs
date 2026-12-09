@@ -41,10 +41,19 @@ impl PixFmt {
     }
 }
 
+thread_local! {
+    static SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Pool workers already keep every core busy: inside them `par_rows` runs inline instead of spawning threads.
+pub fn set_serial(on: bool) {
+    SERIAL.with(|s| s.set(on));
+}
+
 /// Fill `out` row by row (`row_len` bytes each), splitting the rows across CPU cores for big frames.
 pub fn par_rows(out: &mut [u8], row_len: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
     let rows = out.len() / row_len.max(1);
-    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    let n = if SERIAL.with(|s| s.get()) { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8) };
     if n <= 1 || rows < 2 || out.len() < (1 << 18) {
         for (y, r) in out.chunks_exact_mut(row_len).enumerate() {
             f(y, r);

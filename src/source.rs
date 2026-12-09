@@ -41,8 +41,8 @@ pub fn make_source(id: u64, img: image::RgbImage) -> Source {
 pub fn load_source(id: u64, path: &Path, tools: &Tools) -> Result<Source, String> {
     let mut c = tools.ffmpeg()?;
     c.arg("-i").arg(path).args(["-frames:v", "1", "-compression_level", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"]);
-    let png = pipe(c, &[], "чтение изображения")?;
-    let img = image::load_from_memory(&png).map_err(|e| format!("декодирование: {e}"))?.to_rgb8();
+    let png = pipe(c, &[], tr(Tx::ReadingImage))?;
+    let img = image::load_from_memory(&png).map_err(|e| trf(Tx::DecodeErr, &[&e]))?.to_rgb8();
     Ok(make_source(id, img))
 }
 

@@ -3,13 +3,20 @@
 //! Pipeline: image -> raw pixels -> (u8 mono audio) -> codec -> decode -> [sox] (stage 1, cached) -> shifts/crush (stage 2, in memory) -> raw pixels -> RGB.
 //! All heavy work runs on a background worker; stale jobs are dropped via a generation counter.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod anim;
 mod app;
 mod clipboard;
 mod consts;
 mod engine;
 mod history;
+mod icons;
+mod i18n;
+mod layers;
 mod params;
 mod pixels;
+mod scope;
 mod presets;
 mod settings;
 mod source;
@@ -31,13 +38,18 @@ pub use std::time::Instant;
 pub use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, TextureHandle, TextureOptions, Vec2};
 pub use serde::{Deserialize, Serialize};
 
+pub use anim::*;
 pub use app::*;
 pub use clipboard::*;
 pub use consts::*;
 pub use engine::*;
 pub use history::*;
+pub use icons::*;
+pub use i18n::*;
+pub use layers::*;
 pub use params::*;
 pub use pixels::*;
+pub use scope::*;
 pub use presets::*;
 pub use settings::*;
 pub use source::*;

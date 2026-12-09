@@ -4,11 +4,51 @@ mod canvas;
 mod modal;
 mod panels;
 
+/// Canvas tool that edits the active layer's mask.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MaskTool {
+    Off,
+    Rect,
+    Lasso,
+    Brush,
+}
+
+/// A mask gesture in progress (coordinates are normalized image coordinates).
+pub enum MaskDrag {
+    NewRect(Pos2),
+    Move { start: [f32; 4], origin: Pos2 },
+    /// Which edges move: left, top, right, bottom.
+    Resize { start: [f32; 4], edges: [bool; 4] },
+    Lasso(Vec<Pos2>),
+    Brush(Pos2),
+    /// Whole bitmap mask follows the pointer (`origin` = press point).
+    MoveBitmap { start: Arc<Bitmap>, origin: Pos2 },
+}
+
 pub struct App {
     pub ctx: egui::Context,
     pub tools: Tools,
-    pub params: Params,
-    pub locks: Locks,
+    pub layers: Layers,
+    pub next_layer_id: u64,
+    pub tool: MaskTool,
+    pub mdrag: Option<MaskDrag>,
+    pub brush_pct: u32,
+    pub show_mask: bool,
+    pub rand_open: bool,
+    pub anim_open: bool,
+    pub anim: Option<AnimJob>,
+    /// Last finished export: file, frames, seconds.
+    pub anim_done: Option<(PathBuf, usize, f32)>,
+    /// Extra selected layers (ids); only meaningful while it contains the active layer.
+    pub sel: std::collections::BTreeSet<u64>,
+    pub sel_anchor: u64,
+    /// The layer list was the last thing clicked: Cmd+C / Cmd+V act on layers instead of the picture.
+    pub layers_focus: bool,
+    pub layer_clip: Vec<Layer>,
+    pub layers_dirty: bool,
+    /// One-shot "Move mask" mode from the canvas menu.
+    pub move_mask: bool,
+    pub mask_tex: Option<(u64, Mask, bool, TextureHandle)>,
     pub history: History,
     pub hist_dirty: bool,
     pub rng: Rng,
@@ -26,17 +66,20 @@ pub struct App {
     /// Newest rendered frame and the job generation it belongs to.
     pub result: Option<(u64, Arc<Rgb>)>,
     pub last_ms: u128,
+    pub scope: Option<Arc<Scope>>,
     pub busy: bool,
     /// Job generation counter (result ordering).
     pub job_gen: u64,
-    /// Stage-1 key of the last job sent to the worker.
-    pub sent_key: Option<DecKey>,
+    /// Stage-1 keys (per layer) of the last job sent to the worker.
+    pub sent_keys: Vec<(u64, DecKey)>,
     /// When set, a stage-1 change is waiting for the debounce to elapse before being sent.
     pub debounce: Option<Instant>,
     pub last_edit: Instant,
     pub rand_mode: RandMode,
     pub renaming: Option<(usize, String)>,
     pub rename_focus: bool,
+    pub lrename: Option<(u64, String)>,
+    pub lrename_focus: bool,
     pub nearest: bool,
     pub show_left: bool,
     pub show_right: bool,
@@ -44,6 +87,9 @@ pub struct App {
     pub zoom: f32,
     pub offset: Vec2,
     pub fit: bool,
+    pub compare: bool,
+    pub compare_vertical: bool,
+    pub compare_pos: f32,
 
     pub presets: Vec<Preset>,
     pub preset_name: String,
@@ -63,7 +109,8 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         let (settings, serr) = Settings::load();
-        apply_style(&cc.egui_ctx);
+        set_lang(settings.lang);
+        apply_theme(&cc.egui_ctx, settings.theme.is_dark(cc.egui_ctx.system_theme()));
 
         let tools = Tools::detect();
         let gen_id = Arc::new(AtomicU64::new(0));
@@ -78,27 +125,29 @@ impl App {
             Ok(p) => (p, None),
             Err(e) => (vec![], Some(e)),
         };
-        let params = Params::default();
+        let layers = Layers::single(0, Params::default());
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false); // Cmd +/-/0 are handled here (5% steps, saved)
         cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let mut app = App {
-            ctx: cc.egui_ctx.clone(), tools, history: History::new(&params, &presets), hist_dirty: false, params, locks: Locks::default(), rng: Rng::new(), gen_id,
+            ctx: cc.egui_ctx.clone(), tools, history: History::new(&layers, &presets), hist_dirty: false, layers, next_layer_id: 1, tool: MaskTool::Off, mdrag: None, brush_pct: 6, show_mask: true, rand_open: false, anim_open: false, anim: None, anim_done: None, sel: Default::default(), sel_anchor: 0, layers_focus: false, layer_clip: vec![], layers_dirty: false, move_mask: false, mask_tex: None, rng: Rng::new(), gen_id,
             cmd_tx, msg_tx, msg_rx, next_source_id: 1, src: None, src_name: String::new(), orig_tex: None, tex: None,
-            shown_gen: 0, result: None, last_ms: 0, busy: false, job_gen: 0, sent_key: None, debounce: None,
-            last_edit: Instant::now(), rand_mode: RandMode::Balanced, renaming: None, rename_focus: false, nearest: false, show_left: true, show_right: true,
-            zoom: 1.0, offset: Vec2::ZERO, fit: true, presets, preset_name: String::new(), settings, settings_open: false,
+            shown_gen: 0, result: None, last_ms: 0, scope: None, busy: false, job_gen: 0, sent_keys: vec![], debounce: None,
+            last_edit: Instant::now(), rand_mode: RandMode::Balanced, renaming: None, rename_focus: false, lrename: None, lrename_focus: false, nearest: false, show_left: true, show_right: true,
+            zoom: 1.0, offset: Vec2::ZERO, fit: true, compare: false, compare_vertical: true, compare_pos: 0.5, presets, preset_name: String::new(), settings, settings_open: false,
             settings_dirty: false, capturing: None,
-            status: "Перетащи картинку в окно, Cmd+V или «Открыть…»".into(), is_error: false,
+            status: tr(Tx::Hint).into(), is_error: false,
         };
         if app.tools.ffmpeg.is_some() && !missing.is_empty() {
-            app.error(format!("Не найдены: {} ({})", missing.join(", "), install_hint()));
+            app.error(trf(Tx::NotFound, &[&missing.join(", "), &install_hint()]));
         } else if let Some(e) = perr {
-            app.error(format!("presets.json не разобран: {e}"));
+            app.error(trf(Tx::PresetsParseErr, &[&e]));
         } else if let Some(e) = serr {
             app.error(e);
         }
         app
     }
+
+    pub fn modal_open(&self) -> bool { self.settings_open || self.rand_open || self.anim_open }
 
     pub fn info(&mut self, s: impl Into<String>) { self.status = s.into(); self.is_error = false; }
     pub fn error(&mut self, s: impl Into<String>) { self.status = s.into(); self.is_error = true; }
@@ -108,8 +157,8 @@ impl App {
     pub fn schedule(&mut self) {
         let Some(src) = &self.src else { return };
         self.last_edit = Instant::now();
-        let key = DecKey::of(src.id, &self.params);
-        if self.sent_key.as_ref() != Some(&key) {
+        let keys = stage1_keys(src.id, &self.layers);
+        if self.sent_keys != keys {
             self.debounce = Some(Instant::now() + std::time::Duration::from_millis(DEBOUNCE_MS));
             self.busy = true;
         } else if self.debounce.is_none() {
@@ -119,31 +168,67 @@ impl App {
 
     pub fn dispatch(&mut self) {
         let Some(src) = &self.src else { return };
-        let key = DecKey::of(src.id, &self.params);
-        if self.sent_key.as_ref() != Some(&key) {
+        let keys = stage1_keys(src.id, &self.layers);
+        if self.sent_keys != keys {
             self.gen_id.fetch_add(1, Ordering::SeqCst); // abandon an in-flight stage 1 for older settings
-            self.sent_key = Some(key);
+            self.sent_keys = keys;
         }
         self.debounce = None;
         self.job_gen += 1;
         self.busy = true;
         let s1_gen = self.gen_id.load(Ordering::SeqCst);
-        let _ = self.cmd_tx.send(Cmd::Job(Job { gen: self.job_gen, s1_gen, params: self.params.clone() }));
+        let _ = self.cmd_tx.send(Cmd::Job(Job { gen: self.job_gen, s1_gen, layers: self.layers.list.iter().map(LayerJob::of).collect(), batch: false }));
     }
 
     // ── history ──
 
+    pub fn src_ref(&self) -> Option<SrcRef> {
+        self.src.as_ref().map(|s| SrcRef { src: s.clone(), name: self.src_name.clone() })
+    }
+
     pub fn commit_history(&mut self) {
-        self.history.commit(&self.params, &self.presets);
+        let sr = self.src_ref();
+        self.history.commit(&self.layers, &self.presets, sr);
         self.hist_dirty = false;
     }
 
+    /// Make `s` the current photo: fresh textures, worker source, no result yet. The caller dispatches/schedules a render.
+    fn install_source(&mut self, s: Arc<Source>, name: String) {
+        self.gen_id.fetch_add(1, Ordering::SeqCst);
+        self.src_name = name;
+        self.src = Some(s.clone());
+        self.result = None;
+        self.tex = None;
+        self.sent_keys.clear();
+        self.mdrag = None;
+        self.debounce = None;
+        self.job_gen += 1;
+        self.shown_gen = self.job_gen; // results of the previous image are older than this
+        self.fit = true;
+        let o = self.texture_opts();
+        self.orig_tex = Some(self.ctx.load_texture("orig", rgb_to_color(&s.full), o));
+        let _ = self.cmd_tx.send(Cmd::Source(s));
+    }
+
     fn apply_snap(&mut self, snap: Snap) {
-        self.params = snap.params;
+        if let Some(sr) = snap.src {
+            if self.src.as_ref().map(|s| s.id) != Some(sr.src.id) {
+                let msg = trf(Tx::ImageRestored, &[&sr.name]);
+                self.install_source(sr.src, sr.name);
+                self.info(msg);
+            }
+        }
+        self.mdrag = None;
+        let old = std::mem::replace(&mut self.layers, snap.layers);
+        for l in &mut self.layers.list {
+            if let Some(o) = old.list.iter().find(|o| o.id == l.id) {
+                l.locks = o.locks; // locks are not part of an undo step
+            }
+        }
         if snap.presets != self.presets {
             self.presets = snap.presets;
             if let Err(e) = write_presets(&self.presets) {
-                self.error(format!("presets.json не сохранён: {e}"));
+                self.error(trf(Tx::PresetsSaveErr, &[&e]));
             }
             self.renaming = None;
         }
@@ -170,7 +255,7 @@ impl App {
         self.next_source_id += 1;
         let (tools, tx) = (self.tools.clone(), self.msg_tx.clone());
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.info(format!("Загружаю {name}…"));
+        self.info(trf(Tx::Loading, &[&name]));
         std::thread::spawn(move || {
             let _ = match load_source(id, &path, &tools) {
                 Ok(s) => tx.send(Msg::Loaded(Arc::new(s), name)),
@@ -187,7 +272,7 @@ impl App {
         self.next_source_id += 1;
         let (tools, tx) = (self.tools.clone(), self.msg_tx.clone());
         let ctx = self.ctx.clone();
-        self.info("Читаю буфер обмена…");
+        self.info(tr(Tx::ReadingClipboard));
         std::thread::spawn(move || {
             let msg = match clipboard_file() {
                 Some(path) => {
@@ -198,8 +283,8 @@ impl App {
                     }
                 }
                 None => match clipboard_image() {
-                    Some(img) => Msg::Loaded(Arc::new(make_source(id, img)), "буфер обмена".into()),
-                    None => Msg::LoadFailed("В буфере обмена нет изображения или файла".into()),
+                    Some(img) => Msg::Loaded(Arc::new(make_source(id, img)), tr(Tx::ClipboardName).into()),
+                    None => Msg::LoadFailed(tr(Tx::ClipboardEmpty).into()),
                 },
             };
             let _ = tx.send(msg);
@@ -230,24 +315,20 @@ impl App {
         while let Ok(m) = self.msg_rx.try_recv() {
             match m {
                 Msg::Loaded(s, name) => {
-                    self.gen_id.fetch_add(1, Ordering::SeqCst);
-                    self.src_name = name;
-                    self.src = Some(s.clone());
-                    self.result = None;
-                    self.tex = None;
-                    self.sent_key = None;
-                    self.debounce = None;
-                    self.job_gen += 1;
-                    self.shown_gen = self.job_gen; // results of the previous image are older than this
-                    self.fit = true;
-                    let o = self.texture_opts();
-                    self.orig_tex = Some(ctx.load_texture("orig", rgb_to_color(&s.full), o));
-                    let _ = self.cmd_tx.send(Cmd::Source(s));
-                    self.info(format!("{}: {}×{}", self.src_name, self.src.as_ref().unwrap().full.w, self.src.as_ref().unwrap().full.h));
+                    if self.hist_dirty { self.commit_history(); } // pending edits belong to the old photo
+                    let first = self.src.is_none();
+                    let (w, h) = (s.full.w, s.full.h);
+                    self.install_source(s, name);
+                    if first {
+                        if let Some(sr) = self.src_ref() { self.history.adopt_first_source(&sr); }
+                    } else {
+                        self.commit_history(); // replacing a photo is an undo step
+                    }
+                    self.info(format!("{}: {}×{}", self.src_name, w, h));
                     self.dispatch();
                 }
                 Msg::LoadFailed(e) => self.error(e),
-                Msg::Done { gen, img, ms } => {
+                Msg::Done { gen, img, ms, scope } => {
                     if gen < self.shown_gen { continue; }
                     let o = self.texture_opts();
                     let ci = rgb_to_color(&img);
@@ -257,6 +338,7 @@ impl App {
                     }
                     self.shown_gen = gen;
                     self.last_ms = ms;
+                    self.scope = Some(scope);
                     self.result = Some((gen, img));
                     if gen == self.job_gen && self.debounce.is_none() {
                         self.busy = false;
@@ -273,6 +355,37 @@ impl App {
         }
     }
 
+    /// Start the GIF / MP4 export of the current layer stack.
+    pub fn start_anim(&mut self) {
+        let Some(src) = self.src.clone() else { return self.error(tr(Tx::NoImage)) };
+        if self.anim.is_some() {
+            return;
+        }
+        self.anim_done = None;
+        self.anim = Some(spawn(self.tools.clone(), src, self.layers.list.clone(), self.settings.anim, self.settings.save_path(), self.ctx.clone()));
+    }
+
+    fn poll_anim(&mut self) {
+        let Some(job) = &self.anim else { return };
+        let Ok(m) = job.rx.try_recv() else {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        };
+        let (frames, secs) = (job.total, job.started.elapsed().as_secs_f32());
+        self.anim = None;
+        match m {
+            AnimMsg::Done(p) => {
+                self.info(trf(Tx::AnimSaved, &[&p.display()]));
+                if self.settings.anim.open_when_done {
+                    open_external(&p, false);
+                }
+                self.anim_done = Some((p, frames, secs));
+            }
+            AnimMsg::Failed(e) => self.error(trf(Tx::AnimFailed, &[&e])),
+            AnimMsg::Cancelled => self.info(tr(Tx::AnimCancelled)),
+        }
+    }
+
     pub fn current_full(&self) -> Option<Arc<Rgb>> {
         let (g, r) = self.result.as_ref()?;
         (*g == self.job_gen && self.debounce.is_none()).then(|| r.clone())
@@ -280,21 +393,21 @@ impl App {
 
     pub fn copy_result(&mut self) {
         let Some(r) = self.current_full() else {
-            return self.error("Результат ещё рендерится — подожди секунду");
+            return self.error(tr(Tx::StillRendering));
         };
         let rgba: Vec<u8> = r.data.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
         let res = arboard::Clipboard::new().and_then(|mut c| {
             c.set_image(arboard::ImageData { width: r.w as usize, height: r.h as usize, bytes: rgba.into() })
         });
         match res {
-            Ok(()) => self.info("Скопировано в буфер обмена"),
-            Err(e) => self.error(format!("Буфер обмена: {e}")),
+            Ok(()) => self.info(tr(Tx::Copied)),
+            Err(e) => self.error(trf(Tx::ClipboardErr, &[&e])),
         }
     }
 
     pub fn save_result(&mut self) {
         let Some(r) = self.current_full() else {
-            return self.error("Результат ещё рендерится — подожди секунду");
+            return self.error(tr(Tx::StillRendering));
         };
         let dir = self.settings.save_path();
         let png = self.settings.export_png;
@@ -312,14 +425,14 @@ impl App {
             }
         });
         match res {
-            Ok(()) => self.info(format!("Сохранено: {}", path.display())),
-            Err(e) => self.error(format!("Не удалось сохранить: {e}")),
+            Ok(()) => self.info(trf(Tx::Saved, &[&path.display()])),
+            Err(e) => self.error(trf(Tx::SaveFailed, &[&e])),
         }
     }
 
     pub fn handle_events(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let (dropped, events) = ctx.input(|i| (i.raw.dropped_files.clone(), i.events.clone()));
-        if self.settings_open {
+        if self.modal_open() {
             return;
         }
         if let Some(p) = dropped.iter().next().map(|d| d.path().to_path_buf()) {
@@ -334,10 +447,23 @@ impl App {
                 // icon, so ignore the payload and let `paste_from_clipboard` look at the real clipboard (once).
                 egui::Event::PasteImage(_) | egui::Event::Paste(_) if !typing && !pasted => {
                     pasted = true;
-                    self.paste_from_clipboard();
+                    if self.layers_focus && !self.layer_clip.is_empty() {
+                        self.paste_layers();
+                    } else {
+                        self.paste_from_clipboard();
+                    }
                 }
                 // winit turns Cmd+C into Event::Copy (no key event), so the default Copy binding arrives here
+                egui::Event::Copy if !typing && self.layers_focus && copy_is_cmd_c => self.copy_layers(),
                 egui::Event::Copy if !typing && copy_is_cmd_c => actions.push(Action::Copy),
+                egui::Event::Key { key: Key::Backspace | Key::Delete, pressed: true, modifiers, .. } if !typing && !modifiers.command => {
+                    let idx = self.selected_idx();
+                    self.delete_layers(&idx);
+                }
+                egui::Event::Key { key: Key::D, pressed: true, modifiers, .. } if !typing && modifiers.command && !modifiers.shift => {
+                    let idx = self.selected_idx();
+                    self.dup_layers(&idx);
+                }
                 _ => {}
             }
         }
@@ -345,7 +471,7 @@ impl App {
 
     /// Configurable keyboard shortcuts (hold-type `ShowOriginal` is handled by the canvas).
     pub fn shortcut_actions(&self, ctx: &egui::Context) -> Vec<Action> {
-        if self.settings_open || ctx.egui_wants_keyboard_input() {
+        if self.modal_open() || ctx.egui_wants_keyboard_input() {
             return vec![];
         }
         let mut list: Vec<(Action, Shortcut)> = Action::ALL
@@ -383,13 +509,47 @@ impl App {
         let step = |d: f32| (((cur + d) * 100.0).round() / 100.0).clamp(UI_SCALE_MIN, UI_SCALE_MAX);
         let new = if reset { 1.0 } else if up { step(UI_SCALE_STEP) } else if down { step(-UI_SCALE_STEP) } else { return };
         self.settings.ui_scale = new;
-        self.info(format!("Масштаб интерфейса: {:.0}%", new * 100.0));
+        self.info(trf(Tx::UiScaleMsg, &[&format!("{:.0}", new * 100.0)]));
+    }
+
+    pub fn new_layer_id(&mut self) -> u64 {
+        self.next_layer_id += 1;
+        self.next_layer_id - 1
+    }
+
+    /// Randomize the active layer (respecting its locks); with Zones on, also replace the earlier random zones
+    /// by 1–4 fresh layers with rectangular masks.
+    pub fn randomize_now(&mut self) {
+        let mode = self.rand_mode;
+        let cfg = self.settings.rand;
+        if !cfg.zones {
+            let l = self.layers.cur_mut();
+            randomize(&mut l.params, l.locks, &mut self.rng, mode, &cfg.custom);
+            return;
+        }
+        if self.layers.list.iter().all(|l| l.auto) {
+            self.layers.list[0].auto = false;
+        }
+        let target = if self.layers.cur().auto {
+            self.layers.list.iter().position(|l| !l.auto).unwrap_or(0)
+        } else {
+            self.layers.active
+        };
+        let tid = self.layers.list[target].id;
+        self.layers.list.retain(|l| !l.auto);
+        self.layers.active = self.layers.list.iter().position(|l| l.id == tid).unwrap_or(0);
+        let l = self.layers.cur_mut();
+        randomize(&mut l.params, l.locks, &mut self.rng, mode, &cfg.custom);
+        let dims = self.src.as_ref().map_or((1024, 768), |s| (s.full.w, s.full.h));
+        let mut zones = random_zones(&mut self.rng, mode, &cfg, dims, &mut self.next_layer_id, &|i| format!("{} {i}", tr(Tx::ZoneWord)));
+        zones.truncate(MAX_LAYERS.saturating_sub(self.layers.list.len()));
+        self.layers.list.extend(zones);
     }
 
     pub fn run_action(&mut self, a: Action, changed: &mut bool) {
         match a {
             Action::Randomize => {
-                randomize(&mut self.params, self.locks, &mut self.rng, self.rand_mode);
+                self.randomize_now();
                 *changed = true;
             }
             Action::Undo => *changed |= self.undo(),
@@ -407,16 +567,25 @@ impl App {
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [14.0 / 255.0, 15.0 / 255.0, 18.0 / 255.0, 1.0] // opaque graphite
+        let c = pal().bg;
+        [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let settings_before = self.settings.clone();
+        set_lang(self.settings.lang);
+        SCROLL_NEEDS_MOD.store(self.settings.scroll_needs_mod, Ordering::Relaxed);
+        let dark = self.settings.theme.is_dark(ctx.system_theme());
+        if dark != pal().dark {
+            apply_theme(&ctx, dark);
+        }
         self.poll(&ctx);
+        self.poll_anim();
         let mut changed = false;
         let mut actions = self.shortcut_actions(&ctx);
         self.handle_events(&ctx, &mut actions);
+        changed |= std::mem::take(&mut self.layers_dirty);
         for a in actions {
             self.run_action(a, &mut changed);
         }
@@ -437,26 +606,26 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Открыть…").clicked() {
+                    if ui.button(tr(Tx::Open)).clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "heic", "bmp", "gif", "tif", "tiff"])
+                            .add_filter(tr(Tx::ImageFilter), &["png", "jpg", "jpeg", "webp", "heic", "bmp", "gif", "tif", "tiff"])
                             .pick_file()
                         {
                             self.open_path(p);
                         }
                     }
-                    if ui.button("Вставить").on_hover_text("Cmd+V").clicked() {
+                    if ui.button(tr(Tx::Paste)).on_hover_text(if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" }).clicked() {
                         self.paste_from_clipboard();
                     }
                     ui.separator();
                     let (cu, cr) = (self.history.can_undo(), self.history.can_redo());
                     let ul = self.settings.shortcut(Action::Undo).label();
                     let rl = self.settings.shortcut(Action::Redo).label();
-                    if ui.add_enabled(cu, egui::Button::new("<").min_size(Vec2::new(26.0, 0.0))).on_hover_text(format!("Отменить ({ul})")).clicked() {
+                    if ui.add_enabled_ui(cu, |ui| icon_button(ui, Icon::Undo, &trf(Tx::UndoTip, &[&ul]), false)).inner.clicked() {
                         changed |= self.undo();
                     }
-                    ui.label(egui::RichText::new(format!("{}/{}", self.history.idx + 1, self.history.stack.len())).color(TEXT_DIM));
-                    if ui.add_enabled(cr, egui::Button::new(">").min_size(Vec2::new(26.0, 0.0))).on_hover_text(format!("Повторить ({rl}, Cmd+Y)")).clicked() {
+                    ui.label(egui::RichText::new(format!("{}/{}", self.history.idx + 1, self.history.stack.len())).monospace().color(pal().text_dim));
+                    if ui.add_enabled_ui(cr, |ui| icon_button(ui, Icon::Redo, &trf(Tx::RedoTip, &[&rl]), false)).inner.clicked() {
                         changed |= self.redo();
                     }
                     ui.separator();
@@ -469,29 +638,40 @@ impl eframe::App for App {
                     if ui.button("Fit").clicked() {
                         self.fit = true;
                     }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        toggle_switch(ui, &mut self.compare).on_hover_text(tr(Tx::CompareTip));
+                        ui.label(tr(Tx::BeforeAfter));
+                        if self.compare {
+                            let (ic, tip) = if self.compare_vertical { (Icon::SplitV, tr(Tx::WipeVertical)) } else { (Icon::SplitH, tr(Tx::WipeHorizontal)) };
+                            if icon_button(ui, ic, tip, false).clicked() {
+                                self.compare_vertical = !self.compare_vertical;
+                            }
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // right-to-left: the right panel's button sits at the far edge
-                        let tip = format!("Правая панель ({})", self.settings.shortcut(Action::ToggleRight).label());
+                        let tip = trf(Tx::RightPanelTip, &[&self.settings.shortcut(Action::ToggleRight).label()]);
                         if panel_toggle(ui, false, self.show_right, &tip).clicked() {
                             self.show_right = !self.show_right;
                         }
-                        let tip = format!("Левая панель ({})", self.settings.shortcut(Action::ToggleLeft).label());
+                        let tip = trf(Tx::LeftPanelTip, &[&self.settings.shortcut(Action::ToggleLeft).label()]);
                         if panel_toggle(ui, true, self.show_left, &tip).clicked() {
                             self.show_left = !self.show_left;
                         }
-                        if ui.button("Настройки").clicked() {
+                        if icon_button(ui, Icon::Gear, tr(Tx::SettingsBtn), self.settings_open).clicked() {
                             self.settings_open = true;
                         }
-                        ui.add(egui::Label::new(egui::RichText::new(format!("{} — оригинал", self.settings.shortcut(Action::ShowOriginal).label())).small().color(TEXT_DIM)).truncate());
+                        ui.add(egui::Label::new(egui::RichText::new(trf(Tx::OriginalHint, &[&self.settings.shortcut(Action::ShowOriginal).label()])).small().color(pal().text_dim)).truncate());
                     });
                 });
             });
         if self.tools.ffmpeg.is_none() {
             egui::Panel::top("ffmpeg_banner")
-                .frame(egui::Frame::new().fill(Color32::from_rgb(92, 40, 40)).inner_margin(egui::Margin::symmetric(12, 6)))
+                .frame(egui::Frame::new().fill(pal().banner).inner_margin(egui::Margin::symmetric(12, 6)))
                 .show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("ffmpeg не найден — без него приложение не работает. Установи: {}. Затем перезапусти MP3Glitch.", install_hint()))
+                        egui::RichText::new(trf(Tx::FfmpegBanner, &[&install_hint()]))
                             .color(Color32::WHITE),
                     );
                 });
@@ -499,29 +679,45 @@ impl eframe::App for App {
         egui::Panel::bottom("status").frame(panel_frame().inner_margin(egui::Margin::symmetric(12, 6))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if self.is_error {
-                    ui.colored_label(Color32::from_rgb(240, 120, 120), &self.status);
+                    ui.colored_label(pal().error, &self.status);
                 } else {
                     ui.label(&self.status);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.busy { ui.spinner(); }
                     if self.tex.is_some() {
-                        ui.weak(format!("{} мс · {:.0}%", self.last_ms, self.zoom * 100.0));
+                        ui.label(egui::RichText::new(trf(Tx::MsZoom, &[&self.last_ms, &format!("{:.0}", self.zoom * 100.0)])).monospace().color(pal().text_dim));
                     }
                 });
             });
         });
-        // fixed-width side panels: not resizable, so their contents are never squeezed
+        // side panels: draggable edge, hard min/max so the content never gets squeezed; width persists in settings
         if self.show_left {
-            egui::Panel::left("left").resizable(false).exact_size(LEFT_W).frame(panel_frame()).show(ui, |ui| changed |= self.left_panel(ui));
+            let r = egui::Panel::left("left")
+                .resizable(true)
+                .default_size(self.settings.left_w)
+                .size_range(LEFT_MIN..=LEFT_MAX)
+                .frame(panel_frame())
+                .show(ui, |ui| changed |= self.left_panel(ui));
+            self.settings.left_w = r.response.rect.width().round().clamp(LEFT_MIN, LEFT_MAX);
         }
         if self.show_right {
-            egui::Panel::right("right").resizable(false).exact_size(RIGHT_W).frame(panel_frame()).show(ui, |ui| changed |= self.right_panel(ui));
+            let r = egui::Panel::right("right")
+                .resizable(true)
+                .default_size(self.settings.right_w)
+                .size_range(RIGHT_MIN..=RIGHT_MAX)
+                .frame(panel_frame())
+                .show(ui, |ui| changed |= self.right_panel(ui));
+            self.settings.right_w = r.response.rect.width().round().clamp(RIGHT_MIN, RIGHT_MAX);
         }
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui));
+        changed |= egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.canvas(ui)).inner;
 
         if self.settings_open {
             self.settings_modal(&ctx);
+        } else if self.rand_open {
+            self.rand_modal(&ctx);
+        } else if self.anim_open {
+            self.anim_modal(&ctx);
         }
 
         // settings side effects
@@ -550,7 +746,7 @@ impl eframe::App for App {
         }
         if self.settings_dirty && !dragging {
             if let Err(e) = self.settings.save() {
-                self.error(format!("settings.json не сохранён: {e}"));
+                self.error(trf(Tx::SettingsSaveErr, &[&e]));
             }
             self.settings_dirty = false;
         }

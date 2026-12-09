@@ -25,9 +25,9 @@ pub fn install_hint() -> &'static str {
     if cfg!(target_os = "macos") {
         "brew install ffmpeg sox"
     } else if cfg!(windows) {
-        "winget install ffmpeg  (или распакуй ffmpeg в C:\\ffmpeg\\bin); sox — с sourceforge.net/projects/sox"
+        tr(Tx::HintWindows)
     } else {
-        "sudo apt install ffmpeg sox  (или dnf/pacman install ffmpeg sox)"
+        tr(Tx::HintLinux)
     }
 }
 
@@ -60,14 +60,16 @@ impl Tools {
         v
     }
     pub fn ffmpeg(&self) -> Result<Command, String> {
-        let p = self.ffmpeg.as_ref().ok_or_else(|| format!("ffmpeg не найден ({})", install_hint()))?;
+        let p = self.ffmpeg.as_ref().ok_or_else(|| trf(Tx::ToolMissing, &[&"ffmpeg", &install_hint()]))?;
         let mut c = Command::new(p);
+        no_window(&mut c);
         c.args(["-hide_banner", "-loglevel", "error", "-y"]).env("PATH", &self.path_env);
         Ok(c)
     }
     pub fn sox(&self) -> Result<Command, String> {
-        let p = self.sox.as_ref().ok_or_else(|| format!("sox не найден ({})", install_hint()))?;
+        let p = self.sox.as_ref().ok_or_else(|| trf(Tx::ToolMissing, &[&"sox", &install_hint()]))?;
         let mut c = Command::new(p);
+        no_window(&mut c);
         c.env("PATH", &self.path_env);
         Ok(c)
     }
@@ -76,7 +78,7 @@ impl Tools {
 /// Run `cmd` feeding `input` to stdin; return stdout. Input is written from a thread to avoid deadlocks.
 pub fn pipe(mut cmd: Command, input: &[u8], what: &str) -> Result<Vec<u8>, String> {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("{what}: не удалось запустить: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| trf(Tx::SpawnFailed, &[&what, &e]))?;
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
@@ -103,3 +105,50 @@ pub fn pipe(mut cmd: Command, input: &[u8], what: &str) -> Result<Vec<u8>, Strin
 }
 
 // ───────────────────────────── images ─────────────────────────────
+
+/// Windows: don't flash a console window for child processes of the GUI app.
+pub fn no_window(c: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = c;
+}
+
+/// Open a file in the system's default app, or (`reveal`) show it in the file manager.
+pub fn open_external(path: &Path, reveal: bool) {
+    let mut c;
+    #[cfg(target_os = "macos")]
+    {
+        // Preview.app plays a GIF as a slideshow of frames; Quick Look animates it.
+        let gif = !reveal && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        if gif {
+            let ql = Command::new("qlmanage").arg("-p").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            if ql.is_ok() {
+                return;
+            }
+        }
+        c = Command::new("open");
+        if reveal { c.arg("-R"); }
+        c.arg(path);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if reveal {
+            c = Command::new("explorer");
+            c.arg(format!("/select,{}", path.display()));
+        } else {
+            c = Command::new("cmd");
+            c.args(["/C", "start", ""]).arg(path);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        c = Command::new("xdg-open");
+        c.arg(if reveal { path.parent().unwrap_or(path) } else { path });
+    }
+    no_window(&mut c);
+    let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
