@@ -3,7 +3,7 @@
 # MP3Glitch
 
 ![MP3Glitch](assets/screenshot.png)
-
+![MP3Glitch](assets/demo.mp4)
 **Real-time image databending through audio codecs.** The picture becomes raw pixels → mono u8 audio → encoded as MP3 / Opus / AAC → decoded → (optionally) run through a SoX chain → turned back into an image. The codec's artifacts *are* the glitch art.
 
 ## Features
@@ -12,12 +12,12 @@
 - **SoX rack:** an effect chain applied to the decoded audio — echo, phaser, flanger, reverb, overdrive, chorus, tremolo, pitch, compand, allpass, lowpass, highpass, bandreject, sinc, contrast, downsample, upsample (rack order = chain order; filter frequencies are clamped below Nyquist automatically).
 - **Real-time:** the heavy stage (codec + SoX) is cached; channel shifts, Global Shift and Byte Crush run in memory on every slider move. Everything works at full resolution.
 - **Adjustment layers and masks:** a stack of layers, each with its own glitch parameters, visibility and opacity, blended over the layers below. A layer mask is a **Frame** (rectangle), **Lasso** or **Brush**, with **Feather** and **Invert**; masks can be dragged on the canvas. Layers can be added, duplicated, reordered, hidden, deleted, copied and pasted.
-- **Randomize:** Balanced / Analog / Chaos modes, per-parameter locks, random mask zones with shape presets (Mixed, Rect, Blob, Crack, Dust, Bars, Shards), and a **Clear** button.
+- **Randomize:** Balanced / Analog / Chaos modes plus **Custom**, with a configurable randomization menu (bitrate/rate ranges, shift chances and amplitudes, Byte Crush, SoX effect chance); per-parameter locks; random mask zones: up to 30 zones, a zone size range and a shape choice (Mixed, Rect, Blob, Crack, Dust, Bars, Shards); and a **Clear** button.
 - **Before / After:** split-screen on the canvas, or hold `Space` to see the original.
 - **Waveform and RGB histogram** of the decoded signal.
-- **Animation:** export seamless looping **GIF** and **MP4**; unlocked parameters and masks oscillate over time, masks morph smoothly (Warp / SDF Morph / Shift). Rendering uses all cores; on macOS MP4 is encoded with VideoToolbox (falling back to `libx264`), and a finished GIF opens in Quick Look.
+- **Animation:** export seamless looping **GIF** and **MP4**; export resolution `Original`, `1080p`, `720p` or `480p`; speed modes `Fast` (in-memory parameters only, no codec or SoX) and `Full` (codec + SoX re-run for every frame); motion style `Smooth` (sine) or `Glitch` (chaotic). Unlocked parameters and masks oscillate over time, masks morph smoothly (Warp / SDF Morph / Shift). Rendering uses all cores; on macOS MP4 is encoded with VideoToolbox (falling back to `libx264`), and a finished GIF opens in Quick Look.
 - **Undo / Redo:** 100 steps, including preset operations.
-- **Trackpad:** two-finger scroll over a slider changes its value, `Shift` = ×10/×50, double-click resets; canvas zoom and pan.
+- **Trackpad:** two-finger scroll changes a slider only while `Option`/`Alt` or `Shift` is held (so accidental scrolling of the panels doesn't disturb settings); `Shift` = ×10/×50, double-click resets; canvas zoom and pan.
 - **Presets:** save, overwrite, rename, duplicate, import/export JSON via the clipboard (layers are stored in the preset).
 - **Interface:** light and dark themes, RU / EN language switch, UI scale.
 - Paste/copy images from/to the clipboard, save as JPG/PNG.
