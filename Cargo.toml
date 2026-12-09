@@ -1,6 +1,6 @@
 [package]
 name = "mp3glitch"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Interactive image glitcher: raw pixels -> MP3/AAC/Opus -> raw pixels"
 
@@ -14,7 +14,11 @@ rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 
+[features]
+# Embed ffmpeg/sox (bundled_tools/tools.zip) into the executable; unpacked into a per-version cache on first run.
+bundle-tools = ["dep:zip"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", features = ["x11", "wayland"] }

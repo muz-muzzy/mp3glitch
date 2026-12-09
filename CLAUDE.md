@@ -1,7 +1,7 @@
 # MP3Glitch
 
-Интерактивный глитчер (v1.1.0) изображений: RGB → raw-пиксели (выбранный `pix_fmt`) → u8-моно-аудио → кодек (mp3/aac/opus) → декод → опц. SoX-цепочка → raw → RGB.
-Стек: Rust 2021, `eframe`/`egui` 0.38 (рендер `wgpu`), внешние `ffmpeg`/`ffprobe`/`sox` (ищутся в стандартных папках ОС + `PATH`, с учётом `EXE_SUFFIX`; у Finder-запуска урезанный PATH), `image`, `rfd`, `arboard`, `serde`.
+Интерактивный глитчер (v1.1.1) изображений: RGB → raw-пиксели (выбранный `pix_fmt`) → u8-моно-аудио → кодек (mp3/aac/opus) → декод → опц. SoX-цепочка → raw → RGB.
+Стек: Rust 2021, `eframe`/`egui` 0.38 (рендер `wgpu`), внешние `ffmpeg`/`sox` (порядок поиска: папка исполняемого файла → кэш `bundle-tools` → стандартные папки ОС → `PATH`, с учётом `EXE_SUFFIX`; у Finder-запуска урезанный PATH). Релизные сборки автономны: macOS — ffmpeg/sox + dylib внутри `.app/Contents/MacOS`; Windows/Linux — `--features bundle-tools` (по умолчанию выкл.) вшивает `bundled_tools/tools.zip` (в .gitignore, создаётся в CI) и распаковывает в `%LOCALAPPDATA%\mp3glitch\bin\<ver>` / `~/.cache/mp3glitch/bin/<ver>`, `image`, `rfd`, `arboard`, `serde`.
 Единственный бинарник: `mp3glitch` (`src/main.rs`). Старый CLI удалён.
 
 ## Конвейер (двухэтапный реалтайм, полное разрешение)
@@ -16,13 +16,15 @@
 ```
 Cargo.toml / Cargo.lock
 README.md (ru), README.en.md, .gitignore
-.github/workflows/release.yml   (тег v* → 4 архива: macOS arm64/intel, Windows, Linux)
-packaging/macos/{Info.plist,MP3Glitch.icns}   (для сборки .app в CI)
+.github/workflows/release.yml   (тег v* → macOS arm64/intel `.dmg`, Windows `.zip`, Linux `.tar.gz`; `workflow_dispatch` = dry-run с артефактами без публикации)
+packaging/macos/{Info.plist,MP3Glitch.icns,bundle_libs.sh,dmg_settings.py,dmg_bg*.png,make_dmg_bg.py}   (.app и .dmg в CI: dmgbuild; bundle_libs.sh собирает dylib через install_name_tool → @loader_path)
+packaging/build_sox.sh   (минимальный статический sox 14.4.2 из исходников, только raw + эффекты)
+THIRD_PARTY.md   (лицензии вшитых ffmpeg GPL / sox)
 assets/icon.png, assets/fonts/JetBrainsMono-{Regular,Bold}.ttf   (include_bytes! через ../assets/)
 src/
   main.rs       mod-список, prelude (`use crate::*;` в каждом модуле), main(): окно/иконка
   consts.rs     PH_SPEED, MAX_TEX, OUT_RATE_SPAN, LEFT_W/RIGHT_W, STD_RATES, PIX_FMTS, UI_SCALE_*, DEBOUNCE_MS
-  tools.rs      TOOL_DIRS (по ОС), find_tool, install_hint, Tools, pipe(), no_window (Windows: CREATE_NO_WINDOW), open_external (macOS: .gif → `qlmanage -p`, иначе `open`; Win `cmd /C start`/`explorer /select,`; Linux `xdg-open`)
+  tools.rs      TOOL_DIRS (по ОС), find_tool, install_hint, Tools, pipe(), tool_dirs, модуль bundled (feature bundle-tools), no_window (Windows: CREATE_NO_WINDOW), open_external (macOS: .gif → `qlmanage -p`, иначе `open`; Win `cmd /C start`/`explorer /select,`; Linux `xdg-open`)
   source.rs     Rgb, Source (только full), even_crop, make_source, load_source
   layers.rs     Layer/Layers (параметры, видимость, opacity, маска, locks), Mask (Full/Rect/Bitmap, invert, feather), растеризация лассо/кисти, random_zones
   params.rs     Codec, Sox, Params, Rng, Locks, RandMode (Balanced/Analog/Chaos), randomize

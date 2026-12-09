@@ -24,9 +24,30 @@ https://github.com/user-attachments/assets/f428ef90-5928-4adc-8c9c-2872cac16cba
 - **Interface:** light and dark themes, RU / EN language switch, UI scale.
 - Paste/copy images from/to the clipboard, save as JPG/PNG.
 
-## Installing dependencies
+## Installation
 
-`ffmpeg` and `sox` are required (the app looks in standard folders and `PATH`).
+The prebuilt releases are **fully self-contained**: `ffmpeg` and `sox` are bundled inside, nothing else needs to be installed. Download the file for your platform from [Releases](../../releases).
+
+- **macOS** — `MP3Glitch-macos-apple-silicon.dmg` (M1/M2/M3/M4) or `MP3Glitch-macos-intel.dmg`. Open the image and drag `MP3Glitch.app` to `Applications`. `ffmpeg`, `sox` and their libraries live inside the `.app`. Builds are ad-hoc signed, so macOS may refuse to open the app on first launch: right-click → "Open" → "Open", or remove the quarantine flag in Terminal:
+  ```sh
+  xattr -cr /Applications/MP3Glitch.app
+  ```
+- **Windows** — unzip `MP3Glitch-windows-x64.zip` and run `mp3glitch.exe`. It is a single file you can put anywhere; on first launch the tools are unpacked to `%LOCALAPPDATA%\mp3glitch\bin\<version>\`.
+- **Linux** — unpack `MP3Glitch-linux-x64.tar.gz` and run `./mp3glitch`. A single file; the tools are unpacked to `~/.cache/mp3glitch/bin/<version>/`.
+
+The bundled `ffmpeg` (GPL build) and `sox` are third-party programs with their own licenses, see [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## Building from source
+
+```sh
+cargo build --release
+./target/release/mp3glitch
+```
+On Linux you need dev packages: `libgtk-3-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libvulkan-dev`, etc. (full list in `.github/workflows/release.yml`).
+
+A build without the `bundle-tools` feature (the default) uses system `ffmpeg` and `sox`: it looks next to the executable first, then in the standard folders and `PATH`. A build with `--features bundle-tools` embeds the `bundled_tools/tools.zip` archive (`ffmpeg` + `sox`) into the binary.
+
+### Installing ffmpeg and sox for a plain build
 
 **macOS** (Homebrew):
 ```sh
@@ -47,18 +68,6 @@ sudo apt install ffmpeg sox libsox-fmt-all      # Debian / Ubuntu
 sudo dnf install ffmpeg sox                     # Fedora (ffmpeg from RPM Fusion)
 sudo pacman -S ffmpeg sox                       # Arch
 ```
-
-## Installation
-
-Download the archive for your platform from [Releases](../../releases). macOS builds are ad-hoc signed: on first launch right-click → "Open".
-
-## Building from source
-
-```sh
-cargo build --release
-./target/release/mp3glitch
-```
-On Linux you need dev packages: `libgtk-3-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libvulkan-dev`, etc. (full list in `.github/workflows/release.yml`).
 
 ## Shortcuts
 

@@ -8,16 +8,82 @@ pub const TOOL_DIRS: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/l
 #[cfg(windows)]
 pub const TOOL_DIRS: [&str; 2] = [r"C:\ffmpeg\bin", r"C:\Program Files\sox"];
 
-pub fn find_tool(name: &str) -> Option<PathBuf> {
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    for d in TOOL_DIRS {
-        let p = Path::new(d).join(&file);
-        if p.is_file() {
-            return Some(p);
-        }
+/// Directories searched for the tools, best first: next to the executable (macOS `.app/Contents/MacOS`, portable
+/// folders), the unpacked `bundle-tools` cache, the usual install locations, then `PATH`.
+pub fn tool_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![];
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        dirs.push(d);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(&file)).find(|p| p.is_file())
+    #[cfg(feature = "bundle-tools")]
+    dirs.extend(bundled::ensure_extracted());
+    dirs.extend(TOOL_DIRS.iter().map(PathBuf::from));
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
+    dirs
+}
+
+pub fn find_tool(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    dirs.iter().map(|d| d.join(&file)).find(|p| p.is_file())
+}
+
+/// `bundle-tools`: ffmpeg/sox embedded in the executable as a zip, unpacked once into a per-version cache directory.
+#[cfg(feature = "bundle-tools")]
+mod bundled {
+    use super::*;
+
+    static ARCHIVE: &[u8] = include_bytes!("../bundled_tools/tools.zip");
+
+    fn cache_dir() -> Option<PathBuf> {
+        #[cfg(windows)]
+        let base = dirs::data_local_dir()?; // %LOCALAPPDATA%
+        #[cfg(not(windows))]
+        let base = dirs::cache_dir()?; // ~/.cache
+        Some(base.join("mp3glitch").join("bin").join(env!("CARGO_PKG_VERSION")))
+    }
+
+    fn extract(dir: &Path) -> Result<(), String> {
+        let e = |e: &dyn std::fmt::Display| e.to_string();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(ARCHIVE)).map_err(|x| e(&x))?;
+        fs::create_dir_all(dir).map_err(|x| e(&x))?;
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).map_err(|x| e(&x))?;
+            let Some(name) = f.enclosed_name().and_then(|n| n.file_name().map(|n| n.to_owned())) else { continue };
+            if f.is_dir() {
+                continue;
+            }
+            let out = dir.join(name);
+            let mut w = fs::File::create(&out).map_err(|x| e(&x))?;
+            std::io::copy(&mut f, &mut w).map_err(|x| e(&x))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).map_err(|x| e(&x))?;
+            }
+        }
+        fs::write(dir.join(".ok"), b"").map_err(|x| e(&x))
+    }
+
+    /// The cache directory with the unpacked tools (extracted on first run); `None` if that failed.
+    pub fn ensure_extracted() -> Option<PathBuf> {
+        let dir = cache_dir()?;
+        if dir.join(".ok").is_file() {
+            return Some(dir);
+        }
+        // unpack beside the target and rename, so a crash or a second instance never sees half-written files
+        let tmp = dir.with_extension(format!("tmp{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        if extract(&tmp).is_err() {
+            let _ = fs::remove_dir_all(&tmp);
+            return dir.join(".ok").is_file().then_some(dir);
+        }
+        if fs::rename(&tmp, &dir).is_err() {
+            let _ = fs::remove_dir_all(&tmp); // another instance won the race
+        }
+        dir.join(".ok").is_file().then_some(dir)
+    }
 }
 
 /// How to install the external tools on this OS.
@@ -34,28 +100,22 @@ pub fn install_hint() -> &'static str {
 #[derive(Clone)]
 pub struct Tools {
     pub ffmpeg: Option<PathBuf>,
-    pub ffprobe: Option<PathBuf>,
     pub sox: Option<PathBuf>,
     pub path_env: std::ffi::OsString,
 }
 
 impl Tools {
     pub fn detect() -> Self {
-        let mut dirs: Vec<PathBuf> = TOOL_DIRS.iter().map(PathBuf::from).collect();
-        if let Some(p) = std::env::var_os("PATH") {
-            dirs.extend(std::env::split_paths(&p));
-        }
+        let dirs = tool_dirs();
         Tools {
-            ffmpeg: find_tool("ffmpeg"),
-            ffprobe: find_tool("ffprobe"),
-            sox: find_tool("sox"),
+            ffmpeg: find_tool(&dirs, "ffmpeg"),
+            sox: find_tool(&dirs, "sox"),
             path_env: std::env::join_paths(dirs).unwrap_or_default(),
         }
     }
     pub fn missing(&self) -> Vec<&'static str> {
         let mut v = vec![];
         if self.ffmpeg.is_none() { v.push("ffmpeg"); }
-        if self.ffprobe.is_none() { v.push("ffprobe"); }
         if self.sox.is_none() { v.push("sox"); }
         v
     }

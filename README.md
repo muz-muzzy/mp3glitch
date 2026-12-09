@@ -24,9 +24,30 @@ https://github.com/user-attachments/assets/f428ef90-5928-4adc-8c9c-2872cac16cba
 - **Интерфейс:** светлая и тёмная тема, переключатель языка RU / EN, масштаб UI.
 - Вставка и копирование из/в буфер, сохранение в JPG/PNG.
 
-## Установка зависимостей
+## Установка
 
-Нужны `ffmpeg` и `sox` (приложение ищет их в стандартных папках и в `PATH`).
+Готовые сборки **полностью автономны**: `ffmpeg` и `sox` вшиты внутрь, отдельно ставить ничего не нужно. Скачайте файл для своей платформы со страницы [Releases](../../releases).
+
+- **macOS** — `MP3Glitch-macos-apple-silicon.dmg` (M1/M2/M3/M4) или `MP3Glitch-macos-intel.dmg`. Откройте образ и перетащите `MP3Glitch.app` в папку «Программы» (`Applications`). `ffmpeg`, `sox` и их библиотеки лежат внутри `.app`. Сборки подписаны ad-hoc, поэтому при первом запуске macOS может отказаться открыть приложение: нажмите ПКМ → «Открыть» → «Открыть» либо снимите карантин в Терминале:
+  ```sh
+  xattr -cr /Applications/MP3Glitch.app
+  ```
+- **Windows** — распакуйте `MP3Glitch-windows-x64.zip`, запустите `mp3glitch.exe`. Это один файл: его можно положить куда угодно. При первом запуске инструменты распаковываются в `%LOCALAPPDATA%\mp3glitch\bin\<версия>\`.
+- **Linux** — распакуйте `MP3Glitch-linux-x64.tar.gz`, запустите `./mp3glitch`. Один файл; инструменты распаковываются в `~/.cache/mp3glitch/bin/<версия>/`.
+
+Вшитые `ffmpeg` (GPL-сборка) и `sox` — сторонние программы со своими лицензиями, см. [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## Сборка из исходников
+
+```sh
+cargo build --release
+./target/release/mp3glitch
+```
+На Linux потребуются dev-пакеты: `libgtk-3-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libvulkan-dev` и др. (полный список — в `.github/workflows/release.yml`).
+
+Сборка без feature `bundle-tools` (по умолчанию) использует системные `ffmpeg` и `sox`: сначала ищет рядом с исполняемым файлом, затем в стандартных папках и `PATH`. Сборка с `--features bundle-tools` вшивает архив `bundled_tools/tools.zip` (`ffmpeg` + `sox`) в бинарник.
+
+### Установка ffmpeg и sox для обычной сборки
 
 **macOS** (Homebrew):
 ```sh
@@ -47,18 +68,6 @@ sudo apt install ffmpeg sox libsox-fmt-all      # Debian / Ubuntu
 sudo dnf install ffmpeg sox                     # Fedora (ffmpeg из RPM Fusion)
 sudo pacman -S ffmpeg sox                       # Arch
 ```
-
-## Установка
-
-Скачайте архив для своей платформы со страницы [Releases](../../releases). Сборки на macOS подписаны ad-hoc: при первом запуске откройте приложение через ПКМ → «Открыть».
-
-## Сборка из исходников
-
-```sh
-cargo build --release
-./target/release/mp3glitch
-```
-На Linux потребуются dev-пакеты: `libgtk-3-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libvulkan-dev` и др. (полный список — в `.github/workflows/release.yml`).
 
 ## Горячие клавиши
 
