@@ -14,7 +14,7 @@
 ## Дерево
 
 ```
-Cargo.toml / Cargo.lock
+Cargo.toml
 README.md (ru), README.en.md, .gitignore
 .github/workflows/release.yml   (тег v* → macOS arm64/intel `.dmg`, Windows `.zip`, Linux `.tar.gz`; `workflow_dispatch` = dry-run с артефактами без публикации)
 packaging/macos/{Info.plist,MP3Glitch.icns,bundle_libs.sh,dmg_settings.py,dmg_bg*.png,make_dmg_bg.py}   (.app и .dmg в CI: dmgbuild; bundle_libs.sh собирает dylib через install_name_tool → @loader_path)

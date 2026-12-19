@@ -13,6 +13,11 @@ pub enum PixFmt {
     Yuv420,
 }
 
+#[inline]
+fn yuv420_chroma_dims(w: usize, h: usize) -> (usize, usize) {
+    (w / 2 + w % 2, h / 2 + h % 2)
+}
+
 impl PixFmt {
     pub fn parse(s: &str) -> Option<PixFmt> {
         Some(match s {
@@ -28,7 +33,10 @@ impl PixFmt {
     pub fn frame_len(self, w: usize, h: usize) -> usize {
         match self {
             PixFmt::Gray => w * h,
-            PixFmt::Yuv420 => w * h * 3 / 2,
+            PixFmt::Yuv420 => {
+                let (cw, ch) = yuv420_chroma_dims(w, h);
+                w * h + cw * ch * 2
+            }
             _ => w * h * 3,
         }
     }
@@ -52,7 +60,10 @@ pub fn set_serial(on: bool) {
 
 /// Fill `out` row by row (`row_len` bytes each), splitting the rows across CPU cores for big frames.
 pub fn par_rows(out: &mut [u8], row_len: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
-    let rows = out.len() / row_len.max(1);
+    if row_len == 0 || out.is_empty() {
+        return;
+    }
+    let rows = out.len() / row_len;
     let n = if SERIAL.with(|s| s.get()) { 1 } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8) };
     if n <= 1 || rows < 2 || out.len() < (1 << 18) {
         for (y, r) in out.chunks_exact_mut(row_len).enumerate() {
@@ -132,14 +143,14 @@ pub fn rgb_to_raw(fmt: PixFmt, rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
             par_rows(vp, w, |y, row| (0..w).for_each(|x| { let (r, g, b) = px(y, x); row[x] = rgb_to_yuv_px(r, g, b)[2]; }));
         }
         PixFmt::Yuv420 => {
+            let (cw, ch) = yuv420_chroma_dims(w, h);
             let (yp, rest) = out.split_at_mut(wh);
-            let (up, vp) = rest.split_at_mut(wh / 4);
+            let (up, vp) = rest.split_at_mut(cw * ch);
             par_rows(yp, w, |y, row| (0..w).for_each(|x| { let (r, g, b) = px(y, x); row[x] = rgb_to_yuv_px(r, g, b)[0]; }));
-            let cw = w / 2;
             let avg = |cy: usize, cx: usize| -> [u8; 3] {
                 let (mut r, mut g, mut b) = (2, 2, 2);
                 for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                    let p = px(cy * 2 + dy, cx * 2 + dx);
+                    let p = px((cy * 2 + dy).min(h.saturating_sub(1)), (cx * 2 + dx).min(w.saturating_sub(1)));
                     r += p.0; g += p.1; b += p.2;
                 }
                 rgb_to_yuv_px(r >> 2, g >> 2, b >> 2)
@@ -186,10 +197,11 @@ pub fn raw_to_rgb(fmt: PixFmt, raw: &[u8], w: usize, h: usize) -> Vec<u8> {
             }
         }
         PixFmt::Yuv420 => {
-            let cw = w / 2;
+            let (cw, ch) = yuv420_chroma_dims(w, h);
+            let uv = wh + cw * ch;
             for x in 0..w {
                 let c = (y / 2) * cw + x / 2;
-                row[x * 3..x * 3 + 3].copy_from_slice(&yuv_px(raw[y * w + x], raw[wh + c], raw[wh + wh / 4 + c]));
+                row[x * 3..x * 3 + 3].copy_from_slice(&yuv_px(raw[y * w + x], raw[wh + c], raw[uv + c]));
             }
         }
     });
@@ -198,15 +210,37 @@ pub fn raw_to_rgb(fmt: PixFmt, raw: &[u8], w: usize, h: usize) -> Vec<u8> {
 
 /// ffmpeg fallbacks for pixel formats we don't convert ourselves.
 pub fn ffmpeg_to_raw(tools: &Tools, rgb: &[u8], w: usize, h: usize, pix_fmt: &str) -> Result<Vec<u8>, String> {
-    let mut c = tools.ffmpeg()?;
+    ffmpeg_to_raw_with(tools, rgb, w, h, pix_fmt, None).map_err(|e| e.to_string())
+}
+
+pub fn ffmpeg_to_raw_with(
+    tools: &Tools,
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    pix_fmt: &str,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<Vec<u8>, PipeError> {
+    let mut c = tools.ffmpeg().map_err(PipeError::Failed)?;
     c.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]);
-    pipe(c, rgb, "image -> rawvideo")
+    pipe_with(c, rgb, "image -> rawvideo", cancel, PIPE_TIMEOUT)
 }
 
 pub fn ffmpeg_to_rgb(tools: &Tools, raw: &[u8], w: usize, h: usize, pix_fmt: &str) -> Result<Vec<u8>, String> {
-    let mut c = tools.ffmpeg()?;
+    ffmpeg_to_rgb_with(tools, raw, w, h, pix_fmt, None).map_err(|e| e.to_string())
+}
+
+pub fn ffmpeg_to_rgb_with(
+    tools: &Tools,
+    raw: &[u8],
+    w: usize,
+    h: usize,
+    pix_fmt: &str,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<Vec<u8>, PipeError> {
+    let mut c = tools.ffmpeg().map_err(PipeError::Failed)?;
     c.args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", &format!("{w}x{h}"), "-i", "pipe:0", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
-    pipe(c, raw, "rawvideo -> RGB")
+    pipe_with(c, raw, "rawvideo -> RGB", cancel, PIPE_TIMEOUT)
 }
 
 /// Linear-interpolation resample of u8 audio: what Output Rate != Input Rate does to the stream.
@@ -226,6 +260,49 @@ pub fn resample_u8(data: &[u8], from: u32, to: u32) -> Vec<u8> {
             (a + (b - a) * fr + 0.5) as u8
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yuv420_frame_len_matches_written_bytes_for_odd_and_tiny_frames() {
+        for (w, h) in [(2, 2), (3, 3), (1, 1), (1, 5), (5, 1), (0, 0)] {
+            let rgb = vec![100u8; w * h * 3];
+            let raw = rgb_to_raw(PixFmt::Yuv420, &rgb, w, h);
+            assert_eq!(raw.len(), PixFmt::Yuv420.frame_len(w, h), "{w}x{h}");
+            let out = raw_to_rgb(PixFmt::Yuv420, &raw, w, h);
+            assert_eq!(out.len(), w * h * 3, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn yuv420_even_layout_is_unchanged() {
+        assert_eq!(PixFmt::Yuv420.frame_len(2, 2), 6);
+        assert_eq!(PixFmt::Yuv420.frame_len(4, 2), 12);
+        assert_eq!(PixFmt::Yuv420.frame_len(3, 3), 17);
+        assert_eq!(PixFmt::Yuv420.frame_len(1, 1), 3);
+    }
+
+    #[test]
+    fn yuv420_small_roundtrip_stays_close() {
+        let rgb = [100u8, 150, 200];
+        let raw = rgb_to_raw(PixFmt::Yuv420, &rgb, 1, 1);
+        let back = raw_to_rgb(PixFmt::Yuv420, &raw, 1, 1);
+        for (a, b) in rgb.iter().zip(&back) {
+            assert!((*a as i32 - *b as i32).abs() <= 3, "{rgb:?} -> {back:?}");
+        }
+    }
+
+    #[test]
+    fn par_rows_ignores_empty_inputs() {
+        let mut empty: Vec<u8> = vec![];
+        par_rows(&mut empty, 0, |_, _| panic!("must not run"));
+        par_rows(&mut empty, 4, |_, _| panic!("must not run"));
+        let mut out = vec![0u8; 4];
+        par_rows(&mut out, 0, |_, _| panic!("must not run"));
+    }
 }
 
 // ───────────────────────────── render worker ─────────────────────────────

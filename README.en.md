@@ -8,6 +8,8 @@ https://github.com/user-attachments/assets/f428ef90-5928-4adc-8c9c-2872cac16cba
 
 **Real-time image databending through audio codecs.** The picture becomes raw pixels → mono u8 audio → encoded as MP3 / Opus / AAC → decoded → (optionally) run through a SoX chain → turned back into an image. The codec's artifacts *are* the glitch art.
 
+**1.2.0:** native glass panels float over a full-window canvas. Pinch or Cmd/Ctrl-scroll to zoom at the pointer. Drag with the middle or right button to pan, right-click for the context menu. **Pixel** switches to nearest-neighbor sampling; **1:1** maps image pixels to physical display pixels. Use **F6** for focus mode, **Esc** to return. Presets can be searched.
+
 ## Features
 
 - **Codecs:** MP3, Opus, AAC; tweak bitrate, `pix_fmt`, sample rate and Output Rate (row skew).
@@ -17,8 +19,8 @@ https://github.com/user-attachments/assets/f428ef90-5928-4adc-8c9c-2872cac16cba
 - **Randomize:** Balanced / Analog / Chaos modes plus **Custom**, with a configurable randomization menu (bitrate/rate ranges, shift chances and amplitudes, Byte Crush, SoX effect chance); per-parameter locks; random mask zones: up to 30 zones, a zone size range and a shape choice (Mixed, Rect, Blob, Crack, Dust, Bars, Shards); and a **Clear** button.
 - **Before / After:** split-screen on the canvas, or hold `Space` to see the original.
 - **Waveform and RGB histogram** of the decoded signal.
-- **Animation:** export seamless looping **GIF** and **MP4**; export resolution `Original`, `1080p`, `720p` or `480p`; speed modes `Fast` (in-memory parameters only, no codec or SoX) and `Full` (codec + SoX re-run for every frame); motion style `Smooth` (sine) or `Glitch` (chaotic). Unlocked parameters and masks oscillate over time, masks morph smoothly (Warp / SDF Morph / Shift). Rendering uses all cores; on macOS MP4 is encoded with VideoToolbox (falling back to `libx264`), and a finished GIF opens in Quick Look.
-- **Undo / Redo:** 100 steps, including preset operations.
+- **Animation:** export seamless looping **GIF** and **MP4**; export resolution `Original`, `1080p`, `720p` or `480p`; speed modes `Fast` (in-memory parameters only, no codec or SoX) and `Full` (codec + SoX re-run for every frame); motion style `Smooth` (sine) or `Glitch` (chaotic). Unlocked parameters and masks oscillate over time, masks morph smoothly (Warp / SDF Morph / Shift). Rendering limits parallelism based on frame size; on macOS MP4 is encoded with VideoToolbox (falling back to `libx264`), and a finished GIF opens in Quick Look.
+- **Undo / Redo:** up to 100 steps (subject to memory budget), including preset operations.
 - **Trackpad:** two-finger scroll changes a slider only while `Option`/`Alt` or `Shift` is held (so accidental scrolling of the panels doesn't disturb settings); `Shift` = ×10/×50, double-click resets; canvas zoom and pan.
 - **Presets:** save, overwrite, rename, duplicate, import/export JSON via the clipboard (layers are stored in the preset).
 - **Interface:** light and dark themes, RU / EN language switch, UI scale.
@@ -38,6 +40,8 @@ The prebuilt releases are **fully self-contained**: `ffmpeg` and `sox` are bundl
 The bundled `ffmpeg` (GPL build) and `sox` are third-party programs with their own licenses, see [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Building from source
+
+Use current stable Rust and a GPU with Metal, Vulkan or DirectX 12. The local `rust-glass` fork is included in `vendor/rust-glass`; no sibling checkout is required.
 
 ```sh
 cargo build --release

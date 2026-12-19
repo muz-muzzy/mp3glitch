@@ -36,11 +36,13 @@ pub enum Cmd {
 
 pub enum Msg {
     Loaded(Arc<Source>, String),
-    LoadFailed(String),
-    Done { gen: u64, img: Arc<Rgb>, ms: u128, scope: Arc<Scope> },
+    LoadFailed(u64, String),
+    WorkerFailed(String),
+    Done { gen: u64, img: Arc<Rgb>, pixels: Vec<u8>, ms: u128, scope: Arc<Scope> },
     Failed { gen: u64, err: String },
 }
 
+#[derive(Debug)]
 pub enum RenderErr {
     Cancelled,
     Failed(String),
@@ -48,6 +50,15 @@ pub enum RenderErr {
 
 impl From<String> for RenderErr {
     fn from(s: String) -> Self { RenderErr::Failed(s) }
+}
+
+impl From<PipeError> for RenderErr {
+    fn from(e: PipeError) -> Self {
+        match e {
+            PipeError::Cancelled => RenderErr::Cancelled,
+            PipeError::Failed(s) => RenderErr::Failed(s),
+        }
+    }
 }
 
 /// Stage-1 key: everything that influences the decoded byte stream (codec + sox).
@@ -119,13 +130,24 @@ pub type Cache = BTreeMap<u64, LayerCache>;
 /// raw u8 "audio" -> lossy codec -> raw u8 "audio" (encode at `rate`, decode resampled to Output Rate).
 /// `mem`: the coded stream travels through memory (stdout → stdin) instead of a temp file.
 pub fn encode_decode(tools: &Tools, work: &Path, p: &Params, raw: &[u8], mem: bool) -> Result<Vec<u8>, String> {
+    encode_decode_with(tools, work, p, raw, mem, None).map_err(|e| e.to_string())
+}
+
+fn encode_decode_with(
+    tools: &Tools,
+    work: &Path,
+    p: &Params,
+    raw: &[u8],
+    mem: bool,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<Vec<u8>, PipeError> {
     let rate = p.rate.to_string();
     let dec_rate = p.out_rate.unwrap_or(p.rate).to_string();
     let snap = |allowed: &[u32]| allowed.iter().copied().min_by_key(|a| a.abs_diff(p.rate)).unwrap();
     let std_rates = STD_RATES;
     let ext = match p.codec { Codec::Aac => "m4a", Codec::Opus => "opus", _ => "mp3" };
     let enc_path = work.join(format!("enc.{ext}"));
-    let mut c = tools.ffmpeg()?;
+    let mut c = tools.ffmpeg().map_err(PipeError::Failed)?;
     c.args(["-f", "u8", "-ar", &rate, "-ac", "1", "-i", "pipe:0"]);
     let br = match p.codec {
         Codec::Mp3 => format!("{}k", p.bitrate.max(8)),
@@ -145,22 +167,26 @@ pub fn encode_decode(tools: &Tools, work: &Path, p: &Params, raw: &[u8], mem: bo
     c.args(["-c:a", codec, "-b:a", &br, "-ar", &enc_rate.to_string()]);
     if mem {
         c.args(["-f", fmt, "pipe:1"]);
-        let enc = pipe(c, raw, "encode audio")?;
-        let mut d = tools.ffmpeg()?;
+        let enc = pipe_with(c, raw, "encode audio", cancel, PIPE_TIMEOUT)?;
+        let mut d = tools.ffmpeg().map_err(PipeError::Failed)?;
         d.args(["-i", "pipe:0"]);
         if skip > 0 {
             d.args(["-af", &format!("atrim=start_sample={skip}")]);
         }
         d.args(["-f", "u8", "-ar", &dec_rate, "-ac", "1", "pipe:1"]);
-        return pipe(d, &enc, "decode audio");
+        return pipe_with(d, &enc, "decode audio", cancel, PIPE_TIMEOUT);
     }
     c.arg(&enc_path);
-    pipe(c, raw, "encode audio")?;
-    let mut d = tools.ffmpeg()?;
-    d.arg("-i").arg(&enc_path).args(["-f", "u8", "-ar", &dec_rate, "-ac", "1", "pipe:1"]);
-    let out = pipe(d, &[], "decode audio");
+    if let Err(e) = pipe_with(c, raw, "encode audio", cancel, PIPE_TIMEOUT) {
+        let _ = fs::remove_file(&enc_path);
+        return Err(e);
+    }
+    let dec = tools.ffmpeg().map_err(PipeError::Failed).and_then(|mut d| {
+        d.arg("-i").arg(&enc_path).args(["-f", "u8", "-ar", &dec_rate, "-ac", "1", "pipe:1"]);
+        pipe_with(d, &[], "decode audio", cancel, PIPE_TIMEOUT)
+    });
     let _ = fs::remove_file(&enc_path);
-    out
+    dec
 }
 
 /// Stage 1: image -> raw -> codec -> [sox] -> raw bytes of exactly the frame size (the expensive, cacheable part).
@@ -176,9 +202,10 @@ pub fn decode_stage(
     batch: bool,
 ) -> Result<Vec<u8>, RenderErr> {
     let (w, h) = (img.w as usize, img.h as usize);
+    let cancelled = || check().is_err();
     let raw = match fmt {
         Some(f) => rgb_to_raw(f, &img.data, w, h),
-        None => ffmpeg_to_raw(tools, &img.data, w, h, &p.pix_fmt)?,
+        None => ffmpeg_to_raw_with(tools, &img.data, w, h, &p.pix_fmt, Some(&cancelled))?,
     };
     let frame_len = raw.len();
     check()?;
@@ -188,7 +215,7 @@ pub fn decode_stage(
     let mut data = match p.codec {
         Codec::None => resample_u8(&raw, p.rate, dec_rate_n),
         _ => {
-            let out = encode_decode(tools, work, p, &raw, batch)?;
+            let out = encode_decode_with(tools, work, p, &raw, batch, Some(&cancelled))?;
             check()?;
             out
         }
@@ -199,9 +226,10 @@ pub fn decode_stage(
         let mut c = tools.sox()?;
         let sfmt = ["-t", "raw", "-r", &dec_rate, "-e", "unsigned-integer", "-b", "8", "-c", "1"];
         c.arg("-q").args(sfmt).arg("-").args(sfmt).arg("-").args(fx);
-        match pipe(c, &data, &format!("sox {}", fx.join(" "))) {
+        match pipe_with(c, &data, &format!("sox {}", fx.join(" ")), Some(&cancelled), PIPE_TIMEOUT) {
             Ok(d) => data = d,
-            Err(_) if batch => {}
+            Err(PipeError::Cancelled) => return Err(RenderErr::Cancelled),
+            Err(PipeError::Failed(_)) if batch => {}
             Err(e) => return Err(e.into()),
         }
         check()?;
@@ -212,6 +240,18 @@ pub fn decode_stage(
 
 /// Stage 2: byte crush, global shift, raw -> RGB, per-channel shift. Pure in-memory math.
 pub fn stage2(dec: &[u8], p: &Params, fmt: Option<PixFmt>, tools: &Tools, w: usize, h: usize) -> Result<Rgb, RenderErr> {
+    stage2_with_cancel(dec, p, fmt, tools, w, h, None)
+}
+
+pub fn stage2_with_cancel(
+    dec: &[u8],
+    p: &Params,
+    fmt: Option<PixFmt>,
+    tools: &Tools,
+    w: usize,
+    h: usize,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<Rgb, RenderErr> {
     let mut tmp: Vec<u8>;
     let data: &[u8] = if p.crush > 0 || p.shift != 0 {
         tmp = dec.to_vec();
@@ -230,7 +270,7 @@ pub fn stage2(dec: &[u8], p: &Params, fmt: Option<PixFmt>, tools: &Tools, w: usi
 
     let mut rgb = match fmt {
         Some(f) => raw_to_rgb(f, data, w, h),
-        None => ffmpeg_to_rgb(tools, data, w, h, &p.pix_fmt)?,
+        None => ffmpeg_to_rgb_with(tools, data, w, h, &p.pix_fmt, cancel)?,
     };
     if rgb.len() != w * h * 3 {
         return Err(RenderErr::Failed(trf(Tx::BadFrameSize, &[&rgb.len()])));
@@ -315,7 +355,8 @@ pub fn render_layer(
     let s2 = S2Key::of(p);
     if !matches!(&e.out, Some((k, q, _)) if *k == key && *q == s2) {
         let dec = e.dec.as_ref().unwrap().1.clone();
-        e.out = Some((key, s2, Arc::new(stage2(&dec, p, fmt, tools, w, h)?)));
+        let cancelled = || check().is_err();
+        e.out = Some((key, s2, Arc::new(stage2_with_cancel(&dec, p, fmt, tools, w, h, Some(&cancelled))?)));
     }
     if !matches!(&e.alpha, Some((m, _)) if *m == l.mask) {
         e.alpha = Some((l.mask.clone(), l.mask.alpha(w, h).map(Arc::new)));
@@ -350,12 +391,18 @@ pub fn render_image(
     let img = &src.full;
     let (w, h) = (img.w as usize, img.h as usize);
     check()?;
-    cache.retain(|id, _| job.layers.iter().any(|l| l.id == *id));
+    // Bound resident preview data on very large originals. Each cached layer
+    // carries one RGB frame, a raw stream and optionally a full-size alpha.
+    // Keep the topmost slots stable, avoiding an eviction cascade on every drag.
+    let capacity = (1_500_000_000usize / (w*h*7).max(1)).max(1);
+    let keep: Vec<_> = job.layers.iter().rev().filter(|l| l.visible && l.opacity>0).take(capacity).map(|l|l.id).collect();
+    cache.retain(|id,_|keep.contains(id));
     let mut canvas = img.data.clone();
     let mut top: Option<u64> = None;
     for l in job.layers.iter().filter(|l| l.visible && l.opacity > 0) {
         check()?;
-        let e = cache.entry(l.id).or_default();
+        let mut transient = LayerCache::default();
+        let e = if keep.contains(&l.id) {cache.entry(l.id).or_default()} else {&mut transient};
         let (out, alpha) = render_layer(src, l, tools, work, &check, e, job.batch)?;
         blend(&mut canvas, &out.data, alpha.as_deref().map(|v| v.as_slice()), l.opacity, w);
         top = Some(l.id);
@@ -363,11 +410,12 @@ pub fn render_image(
     Ok((Rgb { w: w as u32, h: h as u32, data: canvas }, top))
 }
 
-pub fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context, gen_id: Arc<AtomicU64>, tools: Tools) {
+pub fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, wake: Wake, gen_id: Arc<AtomicU64>, tools: Tools) {
     let work = match tempfile::tempdir() {
         Ok(d) => d,
         Err(e) => {
-            let _ = tx.send(Msg::LoadFailed(format!("tempdir: {e}")));
+            let _ = tx.send(Msg::WorkerFailed(format!("tempdir: {e}")));
+            wake();
             return;
         }
     };
@@ -385,11 +433,52 @@ pub fn worker(rx: Receiver<Cmd>, tx: Sender<Msg>, ctx: egui::Context, gen_id: Ar
         let (Some(job), Some(s)) = (job, src.as_ref()) else { continue };
         let t = Instant::now();
         let msg = match render(s, &job, &tools, work.path(), &gen_id, &mut cache) {
-            Ok((img, sc)) => Msg::Done { gen: job.gen, img: Arc::new(img), ms: t.elapsed().as_millis(), scope: Arc::new(sc) },
+            Ok((img, sc)) => {
+                let pixels = crate::rgba(&img);
+                Msg::Done { gen: job.gen, img: Arc::new(img), pixels, ms: t.elapsed().as_millis(), scope: Arc::new(sc) }
+            }
             Err(RenderErr::Cancelled) => continue,
             Err(RenderErr::Failed(err)) => Msg::Failed { gen: job.gen, err },
         };
         let _ = tx.send(msg);
-        ctx.request_repaint();
+        wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_tools() -> Tools {
+        Tools { ffmpeg: None, sox: None, path_env: Default::default() }
+    }
+
+    #[test]
+    fn stage2_handles_tiny_frames_and_shifts() {
+        let mut p = Params::default();
+        p.pix_fmt = "rgb24".into();
+        p.r_shift = 1;
+        p.g_shift = 2;
+        p.b_shift = 3;
+        p.shift = 1;
+        let dec = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let out = stage2(&dec, &p, Some(PixFmt::Rgb24), &no_tools(), 2, 2).unwrap();
+        assert_eq!((out.w, out.h, out.data.len()), (2, 2, 12));
+    }
+
+    #[test]
+    fn stage2_handles_one_pixel_yuv420() {
+        let rgb = [90u8, 120, 150];
+        let dec = rgb_to_raw(PixFmt::Yuv420, &rgb, 1, 1);
+        let mut p = Params::default();
+        p.pix_fmt = "yuv420p".into();
+        let out = stage2(&dec, &p, Some(PixFmt::Yuv420), &no_tools(), 1, 1).unwrap();
+        assert_eq!((out.w, out.h, out.data.len()), (1, 1, 3));
+    }
+
+    #[test]
+    fn pipe_error_maps_cancellation() {
+        assert!(matches!(RenderErr::from(PipeError::Cancelled), RenderErr::Cancelled));
+        assert!(matches!(RenderErr::from(PipeError::Failed("x".into())), RenderErr::Failed(e) if e == "x"));
     }
 }

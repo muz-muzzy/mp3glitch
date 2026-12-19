@@ -1,5 +1,29 @@
 use crate::*;
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System];
+    pub fn label(self) -> &'static str {
+        tr(match self { ThemeMode::Dark => Tx::ThemeDark, ThemeMode::Light => Tx::ThemeLight, ThemeMode::System => Tx::ThemeSystem })
+    }
+    /// Resolve to a concrete dark/light choice (`system` is what the OS reports).
+    pub fn is_dark(self, system: bool) -> bool {
+        match self {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Randomize,
@@ -35,15 +59,15 @@ impl Action {
     }
     pub fn default_shortcut(self) -> Shortcut {
         match self {
-            Action::Randomize => Shortcut::new(Key::R, true, false, false),
-            Action::Undo => Shortcut::new(Key::Z, true, false, false),
-            Action::Redo => Shortcut::new(Key::Z, true, true, false),
-            Action::Copy => Shortcut::new(Key::C, true, false, false),
-            Action::Save => Shortcut::new(Key::S, true, false, false),
-            Action::ShowOriginal => Shortcut::new(Key::Space, false, false, false),
-            Action::ResetZoom => Shortcut::new(Key::Num0, true, true, false),
-            Action::ToggleLeft => Shortcut::new(Key::OpenBracket, true, false, false),
-            Action::ToggleRight => Shortcut::new(Key::CloseBracket, true, false, false),
+            Action::Randomize => Shortcut::new("R", true, false, false),
+            Action::Undo => Shortcut::new("Z", true, false, false),
+            Action::Redo => Shortcut::new("Z", true, true, false),
+            Action::Copy => Shortcut::new("C", true, false, false),
+            Action::Save => Shortcut::new("S", true, false, false),
+            Action::ShowOriginal => Shortcut::new("Space", false, false, false),
+            Action::ResetZoom => Shortcut::new("0", true, true, false),
+            Action::ToggleLeft => Shortcut::new("OpenBracket", true, false, false),
+            Action::ToggleRight => Shortcut::new("CloseBracket", true, false, false),
         }
     }
 }
@@ -63,39 +87,21 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
-    pub fn new(key: Key, cmd: bool, shift: bool, alt: bool) -> Self {
-        Shortcut { key: key.name().to_string(), cmd, shift, alt, ctrl: false }
+    pub fn new(key: &str, cmd: bool, shift: bool, alt: bool) -> Self {
+        Shortcut { key: key.to_owned(), cmd, shift, alt, ctrl: false }
     }
     pub fn unbound() -> Self {
         Shortcut { key: String::new(), cmd: false, shift: false, alt: false, ctrl: false }
     }
-    pub fn from_event(key: Key, m: egui::Modifiers) -> Self {
-        Shortcut { key: key.name().to_string(), cmd: m.command || m.mac_cmd, shift: m.shift, alt: m.alt, ctrl: m.ctrl && !m.command }
-    }
-    pub fn key(&self) -> Option<Key> {
-        Key::from_name(&self.key)
-    }
-    pub fn modifiers(&self) -> egui::Modifiers {
-        egui::Modifiers { alt: self.alt, ctrl: self.ctrl, shift: self.shift, mac_cmd: self.cmd, command: self.cmd }
-    }
-    pub fn mod_count(&self) -> usize {
-        [self.cmd, self.shift, self.alt, self.ctrl].iter().filter(|b| **b).count()
-    }
     pub fn label(&self) -> String {
-        let Some(k) = self.key() else { return tr(Tx::Unbound).into() };
+        if self.key.is_empty() { return tr(Tx::Unbound).into() };
         let mut v = vec![];
         if self.ctrl { v.push("Ctrl".to_string()); }
         if self.alt { v.push("Alt".to_string()); }
         if self.shift { v.push("Shift".to_string()); }
         if self.cmd { v.push(if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }.to_string()); }
-        v.push(k.name().to_string());
+        v.push(self.key.clone());
         v.join("+")
-    }
-    /// Is this (hold-type) shortcut currently held down?
-    pub fn is_held(&self, i: &egui::InputState) -> bool {
-        let Some(k) = self.key() else { return false };
-        let m = i.modifiers;
-        i.key_down(k) && m.alt == self.alt && m.shift == self.shift && (m.command || m.mac_cmd) == self.cmd && m.ctrl == self.ctrl
     }
 }
 
@@ -260,7 +266,11 @@ impl Default for Settings {
 impl Settings {
     pub fn load() -> (Settings, Option<String>) {
         let Some(path) = settings_path() else { return (Settings::default(), None) };
-        let Ok(text) = fs::read_to_string(&path) else { return (Settings::default(), None) };
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => return (Settings::default(),None),
+            Err(e) => return (Settings::default(),Some(format!("{}: {e}",path.display()))),
+        };
         match serde_json::from_str::<Settings>(&text) {
             Ok(mut s) => {
                 s.jpeg_quality = s.jpeg_quality.clamp(70, 100);
@@ -281,8 +291,13 @@ impl Settings {
     pub fn save(&self) -> Result<(), String> {
         let path = settings_path().ok_or_else(|| tr(Tx::NoHome).to_string())?;
         fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        match fs::read_to_string(&path) {
+            Ok(old) => { serde_json::from_str::<Self>(&old).map_err(|e| e.to_string())?; },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| e.to_string())
+        atomic_write(&path, &json)
     }
     pub fn shortcut(&self, a: Action) -> Shortcut {
         self.shortcuts.get(a.id()).cloned().unwrap_or_else(|| a.default_shortcut())
@@ -300,6 +315,3 @@ impl Settings {
         expand_tilde(&self.save_dir)
     }
 }
-
-// ───────────────────────────── history (undo / redo) ─────────────────────────────
-

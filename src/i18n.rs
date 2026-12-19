@@ -54,6 +54,12 @@ pub fn trf(k: Tx, args: &[&dyn std::fmt::Display]) -> String {
 
 tx! {
     // ── app / top bar / status ──
+    WorkerStopped => ("Остановился фоновый процесс. Перезапустите приложение.", "Background worker stopped. Restart the app."),
+    Search => ("Поиск пресетов", "Search presets"),
+    FocusMode => ("Скрыть панели · F6", "Hide panels · F6"),
+    Restore => ("Вернуть панели · F6", "Show panels · F6"),
+    Saving => ("Сохраняю…", "Saving…"),
+    Pending => ("Завершаю запись…", "Finishing writes…"),
     Hint => ("Перетащи картинку в окно, Cmd+V или «Открыть…»", "Drop an image on the window, press Cmd+V, or click “Open…”"),
     NotFound => ("Не найдены: {0} ({1})", "Not found: {0} ({1})"),
     PresetsParseErr => ("presets.json не разобран: {0}", "Could not parse presets.json: {0}"),

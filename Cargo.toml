@@ -1,6 +1,6 @@
 [package]
 name = "mp3glitch"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "Interactive image glitcher: raw pixels -> MP3/AAC/Opus -> raw pixels"
 
@@ -9,19 +9,20 @@ arboard = "3"
 chrono = "0.4"
 dirs = "5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+rust-glass = { path = "vendor/rust-glass" }
+
+[workspace]
+members = ["vendor/rust-glass"]
+resolver = "2"
 
 [features]
 # Embed ffmpeg/sox (bundled_tools/tools.zip) into the executable; unpacked into a per-version cache on first run.
 bundle-tools = ["dep:zip"]
-
-[target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.38", features = ["x11", "wayland"] }
 
 [profile.release]
 opt-level = 3

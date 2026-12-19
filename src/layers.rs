@@ -303,16 +303,6 @@ impl Mask {
         }
         Some(out)
     }
-
-    /// Effective (inverted) strength of a bitmap mask as a tinted RGBA overlay at bitmap resolution.
-    pub fn overlay(&self, tint: Color32) -> Option<egui::ColorImage> {
-        let Shape::Bitmap(b) = &self.shape else { return None };
-        let px: Vec<Color32> = b.data.iter().map(|v| {
-            let a = if self.invert { 255 - v } else { *v };
-            Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), (a as f32 * 0.42) as u8)
-        }).collect();
-        Some(egui::ColorImage::new([b.w as usize, b.h as usize], px))
-    }
 }
 
 #[derive(Clone)]
@@ -485,7 +475,7 @@ fn crack_bitmap(r: &mut Rng, area: f32, bw: u32, bh: u32) -> Bitmap {
             }
         }
     }
-    let rad = (area * fw * fh / total.max(1.0) / 2.0).clamp(1.0, fw.min(fh) * 0.08);
+    let rad = (area * fw * fh / total.max(1.0) / 2.0).clamp(1.0, (fw.min(fh) * 0.08).max(1.0));
     for (p, q) in segs {
         b.stroke(p, q, rad, 255);
     }
@@ -528,7 +518,7 @@ fn bars_bitmap(r: &mut Rng, area: f32, bw: u32, bh: u32) -> Bitmap {
             break;
         }
         let len = (len_all * r.fl(0.08, 0.9)).max(2.0);
-        let th = (mean * r.fl(0.4, 1.6) / len).clamp(1.0, thick_all * 0.2);
+        let th = (mean * r.fl(0.4, 1.6) / len).clamp(1.0, (thick_all * 0.2).max(1.0));
         let (a0, p0) = (r.fl(0.0, 1.0) * (len_all - len).max(0.0), band0 + r.fl(0.0, 1.0) * band);
         let (x0, y0, x1, y1) = if vertical { (p0, a0, p0 + th, a0 + len) } else { (a0, p0, a0 + len, p0 + th) };
         b.fill_rect(x0 as i32, y0 as i32, x1.ceil() as i32, y1.ceil() as i32, 255);

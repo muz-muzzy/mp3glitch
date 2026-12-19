@@ -135,36 +135,201 @@ impl Tools {
     }
 }
 
+/// Upper bound for one ffmpeg/sox pipe call. A stuck child is killed instead of hanging the worker forever.
+pub const PIPE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipeError {
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for PipeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PipeError::Cancelled => f.write_str("cancelled"),
+            PipeError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for PipeError {}
+
+pub enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    Cancelled,
+    TimedOut,
+}
+
+/// Wait for `child`, killing and reaping it when `cancel` becomes true or `timeout` elapses.
+/// Polls so a long-running tool stays cancellable without blocking the caller.
+pub fn wait_child(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> std::io::Result<WaitOutcome> {
+    let now = Instant::now();
+    let deadline = now.checked_add(timeout).unwrap_or(now + std::time::Duration::from_secs(86_400));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(WaitOutcome::Exited(status)),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+        if cancel.is_some_and(|c| c()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(WaitOutcome::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(WaitOutcome::TimedOut);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Kill a child and reap it so it cannot linger as a zombie.
+pub fn kill_and_wait(child: &mut std::process::Child) -> std::io::Result<std::process::ExitStatus> {
+    let _ = child.kill();
+    child.wait()
+}
+
 /// Run `cmd` feeding `input` to stdin; return stdout. Input is written from a thread to avoid deadlocks.
-pub fn pipe(mut cmd: Command, input: &[u8], what: &str) -> Result<Vec<u8>, String> {
+pub fn pipe(cmd: Command, input: &[u8], what: &str) -> Result<Vec<u8>, String> {
+    pipe_with(cmd, input, what, None, PIPE_TIMEOUT).map_err(|e| e.to_string())
+}
+
+/// Like [`pipe`], but checks `cancel` while the child runs and kills it after `timeout`.
+/// All child handles are drained concurrently, errors are surfaced, and the child is always waited for.
+pub fn pipe_with(
+    mut cmd: Command,
+    input: &[u8],
+    what: &str,
+    cancel: Option<&dyn Fn() -> bool>,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, PipeError> {
+    if cancel.is_some_and(|c| c()) {
+        return Err(PipeError::Cancelled);
+    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| trf(Tx::SpawnFailed, &[&what, &e]))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let (out, err) = std::thread::scope(|s| {
-        s.spawn(move || {
-            let _ = stdin.write_all(input);
+    let mut child = cmd.spawn().map_err(|e| PipeError::Failed(trf(Tx::SpawnFailed, &[&what, &e])))?;
+    let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = kill_and_wait(&mut child);
+        return Err(PipeError::Failed(format!("{what}: stdio pipes unavailable")));
+    };
+    let (waited, wres, ores, eres) = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            let res = stdin.write_all(input).and_then(|_| stdin.flush());
+            drop(stdin);
+            res
         });
-        let e = s.spawn(move || {
+        let out_reader = s.spawn(move || {
             let mut v = Vec::new();
-            let _ = stderr.read_to_end(&mut v);
-            v
+            stdout.read_to_end(&mut v).map(|_| v)
         });
-        let mut o = Vec::new();
-        let _ = stdout.read_to_end(&mut o);
-        (o, e.join().unwrap_or_default())
+        let err_reader = s.spawn(move || {
+            let mut v = Vec::new();
+            stderr.read_to_end(&mut v).map(|_| v)
+        });
+        let waited = wait_child(&mut child, timeout, cancel);
+        if waited.is_err() {
+            let _ = kill_and_wait(&mut child);
+        }
+        let wres = writer.join().map_err(|_| format!("{what}: stdin writer panicked"));
+        let ores = out_reader.join().map_err(|_| format!("{what}: stdout reader panicked"));
+        let eres = err_reader.join().map_err(|_| format!("{what}: stderr reader panicked"));
+        (waited, wres, ores, eres)
     });
-    let status = child.wait().map_err(|e| format!("{what}: {e}"))?;
+
+    let wres = wres.map_err(PipeError::Failed)?;
+    let ores = ores.map_err(PipeError::Failed)?;
+    let eres = eres.map_err(PipeError::Failed)?;
+    let status = match waited {
+        Ok(WaitOutcome::Exited(status)) => status,
+        Ok(WaitOutcome::Cancelled) => return Err(PipeError::Cancelled),
+        Ok(WaitOutcome::TimedOut) => {
+            return Err(PipeError::Failed(format!("{what}: timed out after {:.1} s", timeout.as_secs_f64())));
+        }
+        Err(e) => return Err(PipeError::Failed(format!("{what}: {e}"))),
+    };
+    let err = match eres {
+        Ok(v) => v,
+        Err(e) if status.success() => return Err(PipeError::Failed(format!("{what}: stderr: {e}"))),
+        Err(_) => Vec::new(),
+    };
     if !status.success() {
         let t = String::from_utf8_lossy(&err);
         let tail: Vec<&str> = t.lines().rev().take(4).collect();
-        return Err(format!("{what}: {status}\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+        return Err(PipeError::Failed(format!("{what}: {status}\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"))));
     }
-    Ok(out)
+    if let Err(e) = wres {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(PipeError::Failed(format!("{what}: stdin: {e}")));
+        }
+    }
+    match ores {
+        Ok(v) => Ok(v),
+        Err(e) => Err(PipeError::Failed(format!("{what}: stdout: {e}"))),
+    }
 }
 
 // ───────────────────────────── images ─────────────────────────────
+
+/// Save atomically as `<dir>/glitch_<timestamp>[_N].<ext>` without replacing an existing file.
+/// `write` gets a temporary path in `dir` with the final extension (so image/ffmpeg encoders see the right format);
+/// it becomes visible only after a successful write, and on failure/cancel the temporary file is removed.
+pub fn save_unique(dir: &Path, ext: &str, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
+    let ext = ext.trim_start_matches('.');
+    if ext.is_empty() || ext.contains(['/', '\\']) {
+        return Err(format!("invalid file extension: {ext:?}"));
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let suffix = format!(".{ext}");
+    let tmp = tempfile::Builder::new().prefix(".glitch-").suffix(&suffix).tempfile_in(dir).map_err(|e| e.to_string())?;
+    let mut tmp = tmp.into_temp_path();
+    write(tmp.as_ref())?;
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    for n in 0u32..100_000 {
+        let name = if n == 0 { format!("glitch_{ts}{suffix}") } else { format!("glitch_{ts}_{n}{suffix}") };
+        let dest = dir.join(name);
+        match tmp.persist_noclobber(&dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.path,
+            Err(e) => return Err(e.error.to_string()),
+        }
+    }
+    Err("could not find a unique file name".into())
+}
+
+/// Spawn a detached helper and reap it on a background thread so it never stays a zombie.
+fn spawn_detached(mut c: Command) -> bool {
+    no_window(&mut c);
+    let Ok(child) = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let child = Arc::new(std::sync::Mutex::new(Some(child)));
+    let reaper_child = child.clone();
+    let reaper = std::thread::Builder::new().name("external-open".into()).spawn(move || {
+        if let Some(mut c) = reaper_child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.wait();
+        }
+    });
+    if reaper.is_err() {
+        // Thread creation failed (extremely unlikely): reap here instead of leaking a zombie.
+        if let Some(mut c) = child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.wait();
+        }
+    }
+    true
+}
 
 /// Windows: don't flash a console window for child processes of the GUI app.
 pub fn no_window(c: &mut Command) {
@@ -185,8 +350,9 @@ pub fn open_external(path: &Path, reveal: bool) {
         // Preview.app plays a GIF as a slideshow of frames; Quick Look animates it.
         let gif = !reveal && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
         if gif {
-            let ql = Command::new("qlmanage").arg("-p").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-            if ql.is_ok() {
+            let mut ql = Command::new("qlmanage");
+            ql.arg("-p").arg(path);
+            if spawn_detached(ql) {
                 return;
             }
         }
@@ -209,6 +375,106 @@ pub fn open_external(path: &Path, reveal: bool) {
         c = Command::new("xdg-open");
         c.arg(if reveal { path.parent().unwrap_or(path) } else { path });
     }
-    no_window(&mut c);
-    let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    spawn_detached(c);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_unique_publishes_and_avoids_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now();
+        let mut preexisting = Vec::new();
+        for i in 0..10 {
+            let ts = (now.clone() + chrono::Duration::seconds(i)).format("%Y%m%d_%H%M%S").to_string();
+            let p = dir.path().join(format!("glitch_{ts}.txt"));
+            fs::write(&p, "old").unwrap();
+            preexisting.push(p);
+        }
+        let out = save_unique(dir.path(), "txt", |p| {
+            assert_eq!(p.extension().and_then(|e| e.to_str()), Some("txt"));
+            fs::write(p, "new").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), "new");
+        assert!(!preexisting.contains(&out));
+        for p in &preexisting {
+            assert_eq!(fs::read_to_string(p).unwrap(), "old");
+        }
+        let out2 = save_unique(dir.path(), ".txt", |p| fs::write(p, "second").map_err(|e| e.to_string())).unwrap();
+        assert_ne!(out, out2);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&out2).unwrap(), "second");
+    }
+
+    #[test]
+    fn save_unique_removes_temp_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = save_unique(dir.path(), "png", |_| Err("write failed".into())).unwrap_err();
+        assert_eq!(err, "write failed");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn save_unique_rejects_empty_or_nested_ext() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(save_unique(dir.path(), "", |_| Ok(())).is_err());
+        assert!(save_unique(dir.path(), "a/b", |_| Ok(())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_with_times_out_and_kills_child() {
+        let mut c = Command::new("sleep");
+        c.arg("5");
+        let t = Instant::now();
+        let err = pipe_with(c, &[], "sleep", None, std::time::Duration::from_millis(120)).unwrap_err();
+        assert!(matches!(&err, PipeError::Failed(e) if e.contains("timed out")), "{err:?}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_with_cancels_and_kills_child() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = flag.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            f.store(true, Ordering::SeqCst);
+        });
+        let cancel = || flag.load(Ordering::SeqCst);
+        let cancel_fn: &dyn Fn() -> bool = &cancel;
+        let mut c = Command::new("sleep");
+        c.arg("5");
+        let t = Instant::now();
+        let err = pipe_with(c, &[], "sleep", Some(cancel_fn), std::time::Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err, PipeError::Cancelled);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3));
+        setter.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_reports_io_and_exit_status() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "cat"]);
+        assert_eq!(pipe(c, b"hello", "cat").unwrap(), b"hello");
+
+        let mut c = Command::new("sh");
+        c.args(["-c", "printf boom >&2; exit 7"]);
+        let err = pipe(c, &[], "failing").unwrap_err();
+        assert!(err.contains("failing") && err.contains("7") && err.contains("boom"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_checks_cancel_before_spawn() {
+        let c = Command::new("__mp3glitch_missing_tool__");
+        let cancel = || true;
+        let cancel_fn: &dyn Fn() -> bool = &cancel;
+        let err = pipe_with(c, &[], "never", Some(cancel_fn), std::time::Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err, PipeError::Cancelled);
+    }
 }

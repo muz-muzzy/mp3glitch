@@ -77,12 +77,13 @@ impl AnimCfg {
 
     /// Frame size for a source of `w`×`h` (even numbers, aspect kept, never upscaled).
     pub fn out_size(&self, w: u32, h: u32) -> (u32, u32) {
+        let even = |v: u32| v.max(2) & !1;
         let long = w.max(h);
         if self.max_side == 0 || long <= self.max_side {
-            return (w, h);
+            return (even(w), even(h));
         }
         let k = self.max_side as f32 / long as f32;
-        ((((w as f32 * k) as u32) & !1).max(2), (((h as f32 * k) as u32) & !1).max(2))
+        (even((w as f32 * k) as u32), even((h as f32 * k) as u32))
     }
 
     /// Held positions per loop in `Shift` mask mode.
@@ -260,7 +261,6 @@ pub struct AnimJob {
     cancel: Arc<AtomicU64>,
     pub total: usize,
     pub started: Instant,
-    pub path: PathBuf,
 }
 
 impl AnimJob {
@@ -269,33 +269,65 @@ impl AnimJob {
     }
 }
 
-pub fn spawn(tools: Tools, src: Arc<Source>, layers: Vec<Layer>, cfg: AnimCfg, dir: PathBuf, ctx: egui::Context) -> AnimJob {
+/// Overall export limit; a stuck ffmpeg cannot keep the export thread alive forever.
+const ANIM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Time ffmpeg gets to finish writing after the last frame or after being killed.
+const ANIM_FINISH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for finished-but-unwritten frame pieces held in memory.
+const ANIM_PIECE_BUDGET: usize = 1_500_000_000;
+
+fn memory_window(workers: usize, n_layers: usize, piece_bytes: usize, total_tasks: usize) -> Option<usize> {
+    if n_layers == 0 {
+        return Some(1);
+    }
+    // A frame is composited only after all its layers are ready, so one frame's pieces must fit at once.
+    if piece_bytes.checked_mul(n_layers).map_or(true, |b| b > ANIM_PIECE_BUDGET) {
+        return None;
+    }
+    let target = workers.saturating_mul(3).max(n_layers.saturating_mul(2)).max(8);
+    let cap = if piece_bytes == 0 { target } else { (ANIM_PIECE_BUDGET / piece_bytes).max(1) };
+    Some(target.min(cap).min(total_tasks.max(1)).max(n_layers).max(1))
+}
+
+pub fn spawn(tools: Tools, src: Arc<Source>, layers: Vec<Layer>, mut cfg: AnimCfg, dir: PathBuf, wake: Wake) -> AnimJob {
+    cfg.sanitize();
     let ext = if cfg.format == AnimFormat::Gif { "gif" } else { "mp4" };
-    let path = dir.join(format!("glitch_{}.{ext}", chrono::Local::now().format("%Y%m%d_%H%M%S")));
     let (tx, rx) = channel();
     let progress = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicU64::new(0));
     let total = cfg.frames as usize;
     {
-        let (progress, cancel, path) = (progress.clone(), cancel.clone(), path.clone());
+        let (progress, cancel, wake) = (progress.clone(), cancel.clone(), wake);
         std::thread::spawn(move || {
             // working copies at the export resolution, made once before any frame is rendered
             let (src, layers) = scale_work(&src, layers, &cfg);
-            let mut r = run(&tools, &src, &layers, &cfg, &path, &progress, &cancel, true);
-            if matches!(&r, Err(e) if e.starts_with(ENC_FAILED)) && cfg.format == AnimFormat::Mp4 && hw_h264(&tools) {
-                progress.store(0, Ordering::Relaxed);
-                r = run(&tools, &src, &layers, &cfg, &path, &progress, &cancel, false); // hardware encoder refused: libx264
-            }
-            let msg = match r {
-                Ok(true) => AnimMsg::Done(path),
-                Ok(false) => AnimMsg::Cancelled,
+            let cancelled = AtomicBool::new(false);
+            // The final name is chosen only after a successful encode; a failed/cancelled export leaves no file.
+            let res = save_unique(&dir, ext, |tmp| {
+                let mut r = run(&tools, &src, &layers, &cfg, tmp, &progress, &cancel, true);
+                if matches!(&r, Err(e) if e.starts_with(ENC_FAILED)) && cfg.format == AnimFormat::Mp4 && hw_h264(&tools) {
+                    progress.store(0, Ordering::Relaxed);
+                    r = run(&tools, &src, &layers, &cfg, tmp, &progress, &cancel, false); // hardware encoder refused: libx264
+                }
+                match r {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        cancelled.store(true, Ordering::SeqCst);
+                        Err(String::new())
+                    }
+                    Err(e) => Err(e),
+                }
+            });
+            let msg = match res {
+                Ok(path) => AnimMsg::Done(path),
+                Err(_) if cancelled.load(Ordering::SeqCst) => AnimMsg::Cancelled,
                 Err(e) => AnimMsg::Failed(e),
             };
             let _ = tx.send(msg);
-            ctx.request_repaint();
+            wake();
         });
     }
-    AnimJob { rx, progress, cancel, total, started: Instant::now(), path }
+    AnimJob { rx, progress, cancel, total, started: Instant::now() }
 }
 
 /// Prefix of the error raised when the ffmpeg encoder process itself fails.
@@ -329,8 +361,10 @@ fn hw_h264(tools: &Tools) -> bool {
     static HW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HW.get_or_init(|| {
         let Ok(mut c) = tools.ffmpeg() else { return false };
-        c.args(["-encoders"]).stdin(Stdio::null()).stderr(Stdio::null());
-        c.output().map(|o| String::from_utf8_lossy(&o.stdout).contains("h264_videotoolbox")).unwrap_or(false)
+        c.arg("-encoders");
+        pipe_with(c, &[], "ffmpeg -encoders", None, Duration::from_secs(15))
+            .map(|o| String::from_utf8_lossy(&o).contains("h264_videotoolbox"))
+            .unwrap_or(false)
     })
 }
 
@@ -350,6 +384,19 @@ struct Piece {
 #[allow(clippy::too_many_arguments)]
 fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &Path, progress: &AtomicUsize, cancel: &AtomicU64, hw: bool) -> Result<bool, String> {
     let (w, h) = (src.full.w, src.full.h);
+    let n_frames = cfg.frames as usize;
+    let n_layers = layers.len();
+    let total_tasks = n_frames.checked_mul(n_layers).ok_or_else(|| "animation: too many tasks".to_string())?;
+    let piece_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "animation: frame too large".to_string())?;
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 64);
+    let window = memory_window(workers, n_layers, piece_bytes, total_tasks)
+        .ok_or_else(|| "animation: one frame exceeds the memory limit".to_string())?;
+    // Each live task also needs raw, decoded and staging buffers, apart from
+    // completed pieces. Don't start dozens of codecs for a large original.
+    let workers = workers.min(window).min((ANIM_PIECE_BUDGET / piece_bytes.max(1) / 4).max(1));
     if let Some(d) = out.parent() {
         fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -372,24 +419,42 @@ fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &
     }
     c.arg(out).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| trf(Tx::SpawnFailed, &[&"ffmpeg", &e]))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let (Some(stdin), Some(mut stderr)) = (child.stdin.take(), child.stderr.take()) else {
+        let _ = kill_and_wait(&mut child);
+        let _ = fs::remove_file(out);
+        return Err("ffmpeg: stdio pipes unavailable".into());
+    };
     let err_thread = std::thread::spawn(move || {
         let mut v = Vec::new();
-        let _ = stderr.read_to_end(&mut v);
-        String::from_utf8_lossy(&v).into_owned()
+        let res = stderr.read_to_end(&mut v);
+        (String::from_utf8_lossy(&v).into_owned(), res.map(|_| ()))
     });
 
-    let n_frames = cfg.frames as usize;
-    let n_layers = layers.len();
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 64);
-    let check = || if cancel.load(Ordering::SeqCst) != 0 { Err(RenderErr::Cancelled) } else { Ok(()) };
+    // The writer thread owns ffmpeg's stdin so a blocked write can always be interrupted by killing the child.
+    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let (wtx, wrx) = channel::<Result<(), String>>();
+    let writer = std::thread::spawn(move || {
+        let mut stdin = stdin;
+        let res = (|| -> Result<(), String> {
+            while let Ok(frame) = frame_rx.recv() {
+                stdin.write_all(&frame).map_err(|e| format!("ffmpeg: {e}"))?;
+            }
+            stdin.flush().map_err(|e| format!("ffmpeg: {e}"))
+        })();
+        let _ = wtx.send(res);
+    });
+
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let stop = AtomicBool::new(false);
     let fail = |e: String| {
-        failure.lock().unwrap().get_or_insert(e);
+        failure.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
         stop.store(true, Ordering::SeqCst);
     };
+    let check = || {
+        if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) != 0 { Err(RenderErr::Cancelled) } else { Ok(()) }
+    };
+    let start = Instant::now();
+    let deadline = start.checked_add(ANIM_TIMEOUT).unwrap_or(start + Duration::from_secs(86_400));
 
     // Fast mode: codec / SoX settings never change between frames, so every layer's stage 1 runs once, shared
     let shared: Vec<Option<(DecKey, Arc<Vec<u8>>)>> = if cfg.full {
@@ -401,10 +466,10 @@ fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &
             for _ in 0..workers.min(n_layers.max(1)) {
                 s.spawn(|| {
                     set_serial(true);
-                    let dir = match tempfile::tempdir() { Ok(d) => d, Err(e) => return fail(e.to_string()) };
+                    let dir = match tempfile::tempdir() { Ok(d) => d, Err(e) => return fail(format!("tempdir: {e}")) };
                     loop {
                         let i = next.fetch_add(1, Ordering::SeqCst);
-                        if i >= n_layers || stop.load(Ordering::SeqCst) {
+                        if i >= n_layers || stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) != 0 {
                             return;
                         }
                         let l = &layers[i];
@@ -413,7 +478,7 @@ fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &
                         }
                         // opacity never reaches 0 in the animation unless it is 0 already
                         match decode_layer(src, &LayerJob::of(l), tools, dir.path(), &check, true) {
-                            Ok(v) => *slots[i].lock().unwrap() = Some(v),
+                            Ok(v) => *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(v),
                             Err(RenderErr::Cancelled) => return,
                             Err(RenderErr::Failed(e)) => return fail(e),
                         }
@@ -421,42 +486,46 @@ fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &
                 });
             }
         });
-        slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+        slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).collect()
     };
 
-    let plan = build_plan(layers, cfg, (w, h));
+    let plan = if stop.load(Ordering::SeqCst) { AnimPlan::new() } else { build_plan(layers, cfg, (w, h)) };
     // One flat queue of (frame, layer) tasks, frame-major: every core stays busy across frame boundaries.
     // A compositor (this thread) blends finished layers of a frame in order and feeds ffmpeg strictly in order.
-    let total_tasks = n_frames * n_layers;
     let next = AtomicUsize::new(0);
     let written = AtomicUsize::new(0);
-    // finished-but-unwritten layers are held in memory: cap them at about 1.5 GB
-    let piece_bytes = (w as usize * h as usize * 4).max(1);
-    let window = (workers * 3).max(n_layers * 2).max(8).min(1_500_000_000 / piece_bytes).max(workers).max(n_layers);
+    // finished-but-unwritten layers are held in memory: cap them by the piece budget
+    let worker_count = workers.min(total_tasks.max(1));
     let (ptx, prx) = channel::<(usize, usize, Option<Piece>)>();
+    let mut frames_written = 0usize;
+    let mut early_status: Option<std::process::ExitStatus> = None;
     if !stop.load(Ordering::SeqCst) {
+        let mut frames_done = 0usize;
         std::thread::scope(|s| {
-            for _ in 0..workers {
+            for _ in 0..worker_count {
                 let ptx = ptx.clone();
                 let (next, written, stop, plan, shared, check, fail) = (&next, &written, &stop, &plan, &shared, &check, &fail);
                 s.spawn(move || {
                     set_serial(true);
-                    let dir = match tempfile::tempdir() { Ok(d) => d, Err(e) => return fail(e.to_string()) };
+                    let dir = match tempfile::tempdir() { Ok(d) => d, Err(e) => return fail(format!("tempdir: {e}")) };
                     loop {
                         if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) != 0 {
                             return;
                         }
                         let k = next.fetch_add(1, Ordering::SeqCst);
-                        if k >= total_tasks {
+                        if k >= total_tasks || n_layers == 0 {
                             return;
                         }
                         let (frame, li) = (k / n_layers, k % n_layers);
                         // bounded look-ahead keeps memory flat when the compositor is behind
-                        while k >= written.load(Ordering::SeqCst) * n_layers + window {
+                        while k >= written.load(Ordering::SeqCst).saturating_mul(n_layers).saturating_add(window) {
                             if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) != 0 {
                                 return;
                             }
                             std::thread::sleep(Duration::from_millis(3));
+                        }
+                        if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) != 0 {
+                            return;
                         }
                         let job = frame_layer(&layers[li], frame as f32 / n_frames as f32, cfg, plan);
                         let piece = if job.visible && job.opacity > 0 {
@@ -482,7 +551,24 @@ fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &
             let mut pending: BTreeMap<usize, (usize, Vec<Option<Piece>>)> = BTreeMap::new();
             let mut at = 0;
             'outer: while at < n_frames {
-                let Ok((frame, li, piece)) = prx.recv() else { break };
+                if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) != 0 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    fail(format!("animation timed out after {} s", ANIM_TIMEOUT.as_secs()));
+                    break;
+                }
+                let (frame, li, piece) = match prx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(v) => v,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if let Ok(Some(st)) = child.try_wait() {
+                            early_status = Some(st);
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let e = pending.entry(frame).or_insert_with(|| (0, (0..n_layers).map(|_| None).collect()));
                 e.0 += 1;
                 e.1[li] = piece;
@@ -492,26 +578,124 @@ fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &
                     for p in pieces.into_iter().flatten() {
                         blend(&mut canvas, &p.rgb.data, p.alpha.as_deref().map(|v| v.as_slice()), p.opacity, w as usize);
                     }
-                    if stdin.write_all(&canvas).is_err() {
-                        break 'outer; // ffmpeg quit early: its stderr explains why
+                    let mut frame = Some(canvas);
+                    loop {
+                        if stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) != 0 {
+                            break 'outer;
+                        }
+                        if Instant::now() >= deadline {
+                            fail(format!("animation timed out after {} s", ANIM_TIMEOUT.as_secs()));
+                            break 'outer;
+                        }
+                        match frame_tx.try_send(frame.take().unwrap()) {
+                            Ok(()) => break,
+                            Err(std::sync::mpsc::TrySendError::Full(b)) => {
+                                frame = Some(b);
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'outer,
+                        }
                     }
                     at += 1;
                     written.store(at, Ordering::SeqCst);
                     progress.store(at, Ordering::Relaxed);
                 }
             }
+            frames_done = at;
             stop.store(true, Ordering::SeqCst);
         });
+        frames_written = frames_done;
     }
-    let failure = failure.into_inner().unwrap();
-    let cancelled = failure.is_none() && cancel.load(Ordering::SeqCst) != 0;
-    drop(stdin);
-    if cancelled || failure.is_some() {
+    drop(frame_tx);
+
+    // Let the writer drain and close stdin (or kill ffmpeg if it stopped consuming input).
+    let mut writer_done = false;
+    let mut wait_deadline = deadline;
+    if frames_written >= n_frames {
+        wait_deadline = wait_deadline.min(Instant::now() + ANIM_FINISH_TIMEOUT);
+    }
+    let writer_result: Result<(), String> = loop {
+        let aborted = cancel.load(Ordering::SeqCst) != 0
+            || failure.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+            || early_status.is_some()
+            || frames_written < n_frames;
+        if aborted && early_status.is_none() {
+            let _ = child.kill();
+            wait_deadline = wait_deadline.min(Instant::now() + Duration::from_secs(10));
+        }
+        let deadline_hit = Instant::now() >= deadline;
+        let no_failure = deadline_hit && failure.lock().unwrap_or_else(|p| p.into_inner()).is_none();
+        if no_failure {
+            fail(format!("animation timed out after {} s", ANIM_TIMEOUT.as_secs()));
+            let _ = child.kill();
+            wait_deadline = wait_deadline.min(Instant::now() + Duration::from_secs(10));
+        }
+        match wrx.recv_timeout(Duration::from_millis(20)) {
+            Ok(r) => {
+                writer_done = true;
+                break r;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= wait_deadline {
+                    break Err("ffmpeg: frame writer timed out".into());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                writer_done = true;
+                break Err("ffmpeg: frame writer stopped".into());
+            }
+        }
+    };
+    if writer_done {
+        let _ = writer.join();
+    }
+    let writer_err = match writer_result {
+        Ok(()) => None,
+        Err(e) => Some(e),
+    };
+
+    let aborted = cancel.load(Ordering::SeqCst) != 0
+        || failure.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        || early_status.is_some()
+        || frames_written < n_frames
+        || writer_err.is_some();
+    if aborted && early_status.is_none() {
         let _ = child.kill();
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let err = err_thread.join().unwrap_or_default();
-    if cancelled || failure.is_some() || !status.success() {
+    let mut finish_timeout = false;
+    let mut wait_err = None;
+    let status_opt = if let Some(st) = early_status {
+        Some(st)
+    } else {
+        match wait_child(&mut child, ANIM_FINISH_TIMEOUT, Some(&|| cancel.load(Ordering::SeqCst) != 0)) {
+            Ok(WaitOutcome::Exited(st)) => Some(st),
+            Ok(WaitOutcome::Cancelled) => None,
+            Ok(WaitOutcome::TimedOut) => {
+                finish_timeout = true;
+                None
+            }
+            Err(e) => {
+                wait_err = Some(format!("ffmpeg: {e}"));
+                None
+            }
+        }
+    };
+    if finish_timeout {
+        fail(format!("animation finish timed out after {} s", ANIM_FINISH_TIMEOUT.as_secs()));
+    }
+    if let Some(e) = wait_err {
+        fail(e);
+    }
+    let failure = failure.into_inner().unwrap_or_else(|p| p.into_inner());
+    let cancelled = cancel.load(Ordering::SeqCst) != 0;
+    let incomplete = frames_written < n_frames;
+    let (err, err_read) = match err_thread.join() {
+        Ok(v) => v,
+        Err(_) => (String::new(), Err(std::io::Error::new(std::io::ErrorKind::Other, "stderr reader panicked"))),
+    };
+    let status_failed = status_opt.as_ref().is_some_and(|s| !s.success());
+    let success = failure.is_none() && !cancelled && !incomplete && !status_failed && writer_err.is_none() && err_read.is_ok() && status_opt.is_some();
+    if !success {
         let _ = fs::remove_file(out);
     }
     if let Some(e) = failure {
@@ -520,9 +704,53 @@ fn run(tools: &Tools, src: &Arc<Source>, layers: &[Layer], cfg: &AnimCfg, out: &
     if cancelled {
         return Ok(false);
     }
-    if !status.success() {
+    if let Some(st) = status_opt.as_ref().filter(|s| !s.success()) {
         let tail: Vec<&str> = err.lines().rev().take(4).collect();
-        return Err(format!("{ENC_FAILED} {status}\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+        return Err(format!("{ENC_FAILED} {st}\n{}", tail.into_iter().rev().collect::<Vec<_>>().join("\n")));
+    }
+    if let Some(e) = writer_err {
+        return Err(e);
+    }
+    if incomplete {
+        return Err(format!("{ENC_FAILED} exited before all frames were written"));
+    }
+    if let Err(e) = err_read {
+        return Err(format!("ffmpeg: stderr: {e}"));
+    }
+    if status_opt.is_none() {
+        return Err(format!("{ENC_FAILED} did not exit"));
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_size_stays_even_and_bounded() {
+        let mut cfg = AnimCfg::default();
+        cfg.max_side = 0;
+        assert_eq!(cfg.out_size(1, 1), (2, 2));
+        assert_eq!(cfg.out_size(3, 5), (2, 4));
+        assert_eq!(cfg.out_size(2, 2), (2, 2));
+        cfg.max_side = 480;
+        assert_eq!(cfg.out_size(960, 540), (480, 270));
+        let (w, h) = cfg.out_size(1, 5000);
+        assert!(w >= 2 && h >= 2 && w % 2 == 0 && h % 2 == 0);
+    }
+
+    #[test]
+    fn memory_window_respects_budget_and_progress() {
+        // one huge frame piece: capped by the budget, but at least one frame's layers
+        assert_eq!(memory_window(16, 2, 200_000_000, 60 * 2), Some(7));
+        // a frame with more layers than fit in the budget is rejected instead of risking OOM/deadlock
+        assert_eq!(memory_window(16, 30, 200_000_000, 60 * 30), None);
+        // normal small frames still get the concurrency target
+        assert_eq!(memory_window(16, 30, 10_000_000, 60 * 30), Some(60));
+        // never less than one frame's layers, otherwise the compositor could never complete a frame
+        assert_eq!(memory_window(1, 30, 1_000_000, 30), Some(30));
+        // task count is capped too
+        assert_eq!(memory_window(4, 1, 268_000_000, 16), Some(5));
+    }
 }

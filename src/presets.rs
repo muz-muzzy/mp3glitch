@@ -147,7 +147,11 @@ pub fn presets_path() -> Option<PathBuf> {
 
 pub fn load_presets() -> Result<Vec<Preset>, String> {
     let Some(path) = presets_path() else { return Ok(vec![]) };
-    let Ok(text) = fs::read_to_string(&path) else { return Ok(vec![]) };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -213,7 +217,7 @@ pub fn write_presets(all: &[Preset]) -> Result<(), String> {
     load_presets()?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(all).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| e.to_string())
+    atomic_write(&path, &json)
 }
 
 /// Add `p` under `name`, replacing a preset of the same name in place (unknown keys are kept).
