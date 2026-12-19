@@ -4,7 +4,7 @@
 
 ![MP3Glitch](assets/screenshot.png)
 
-https://github.com/user-attachments/assets/f428ef90-5928-4adc-8c9c-2872cac16cba
+https://github.com/user-attachments/assets/8ce46a51-0966-4257-90f7-bcb1cfe6f381
 
 **Реалтайм databending изображений через аудиокодеки.** Картинка превращается в raw-пиксели → моно-аудио (u8) → кодируется в MP3 / Opus / AAC → декодируется → (опционально) проходит цепочку SoX → снова становится картинкой. Артефакты кодека и есть глитч-арт.
 

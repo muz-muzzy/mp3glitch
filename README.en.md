@@ -4,7 +4,7 @@
 
 ![MP3Glitch](assets/screenshot.png)
 
-https://github.com/user-attachments/assets/f428ef90-5928-4adc-8c9c-2872cac16cba
+https://github.com/user-attachments/assets/8ce46a51-0966-4257-90f7-bcb1cfe6f381
 
 **Real-time image databending through audio codecs.** The picture becomes raw pixels → mono u8 audio → encoded as MP3 / Opus / AAC → decoded → (optionally) run through a SoX chain → turned back into an image. The codec's artifacts *are* the glitch art.
 
